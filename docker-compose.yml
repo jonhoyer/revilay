@@ -1,0 +1,19 @@
+services:
+  revilay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/fireschnupfen/revilay:latest
+    env_file:
+      - .env
+    environment:
+      - PORT=8080
+      - OMNI_HEADLESS=1
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

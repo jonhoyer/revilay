@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "revilay": {
+      "command": "python",
+      "args": [".agents/plugins/revilay/mcp_server.py"],
+      "env": {
+        "REVILAY_BASE_URL": "http://localhost:8080"
+      }
+    }
+  }
+}

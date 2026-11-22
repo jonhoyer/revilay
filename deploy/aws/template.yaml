@@ -1,0 +1,67 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  revilay — Scale-to-zero AWS Lambda Container Image + HTTPS Function URL powered by AWS Lambda Web Adapter.
+
+Parameters:
+  ApsClientId:
+    Type: String
+    Description: Autodesk Platform Services (APS) Client ID.
+  ApsClientSecret:
+    Type: String
+    NoEcho: true
+    Description: Autodesk Platform Services (APS) Client Secret.
+  ApsWebhookSecret:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[A-Za-z0-9]+$"
+    Description: Strictly alphanumeric HMAC secret for APS Webhooks (`[A-Za-z0-9]+`).
+  EntraTenantId:
+    Type: String
+    Default: ""
+    Description: Optional Microsoft Entra ID Tenant ID for Door 1 Bearer JWT verification.
+  AllowedEmailDomain:
+    Type: String
+    Default: ""
+    Description: Optional email domain restriction for Door 1 callers (e.g. yourcompany.com).
+  RevilayApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional static API key for Door 1 CLI/CI callers (`x-api-key` header).
+
+Resources:
+  RevilayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      Architectures:
+        - x86_64
+      MemorySize: 1024
+      Timeout: 900
+      FunctionUrlConfig:
+        AuthType: NONE
+      Environment:
+        Variables:
+          PORT: "8080"
+          AWS_LWA_READINESS_CHECK_PATH: "/api/health"
+          OMNI_HEADLESS: "1"
+          APS_CLIENT_ID: !Ref ApsClientId
+          APS_CLIENT_SECRET: !Ref ApsClientSecret
+          APS_WEBHOOK_SECRET: !Ref ApsWebhookSecret
+          REQUIRE_WEBHOOK_SIGNATURE: "true"
+          REVILAY_AUTO_BOOTSTRAP: "true"
+          ENTRA_TENANT_ID: !Ref EntraTenantId
+          ALLOWED_EMAIL_DOMAIN: !Ref AllowedEmailDomain
+          REVILAY_API_KEY: !Ref RevilayApiKey
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+
+Outputs:
+  RevilayBaseUrl:
+    Description: Public HTTPS Function URL for revilay
+    Value: !GetAtt RevilayFunctionUrl.FunctionUrl
+  RevilayWebhookUrl:
+    Description: Public APS Webhook callback URL
+    Value: !Sub "${RevilayFunctionUrl.FunctionUrl}api/webhook"

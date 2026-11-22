@@ -1,0 +1,36 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Pytest & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local secrets & OAuth caches
+.env
+.env.local
+.entra_token_cache.json
+.token_cache.json
+
+# Baked AppBundle artifact (built in CI from revire)
+data/OmniScript.bundle.zip
+
+# Local Revit / Design Automation outputs
+*.rvt
+*.rfa
+workitem_report.txt
+results.json

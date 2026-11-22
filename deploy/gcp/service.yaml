@@ -1,0 +1,49 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: revilay
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      containerConcurrency: 20
+      timeoutSeconds: 900
+      containers:
+        - image: ghcr.io/fireschnupfen/revilay:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          env:
+            - name: APS_CLIENT_ID
+              value: "REPLACE_WITH_APS_CLIENT_ID"
+            - name: APS_CLIENT_SECRET
+              value: "REPLACE_WITH_APS_CLIENT_SECRET"
+            - name: APS_WEBHOOK_SECRET
+              value: "REPLACE_WITH_ALPHANUMERIC_WEBHOOK_SECRET"
+            - name: REQUIRE_WEBHOOK_SIGNATURE
+              value: "true"
+            - name: REVILAY_AUTO_BOOTSTRAP
+              value: "true"
+            - name: ENTRA_TENANT_ID
+              value: ""
+            - name: ALLOWED_EMAIL_DOMAIN
+              value: ""
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            periodSeconds: 30

@@ -1,0 +1,88 @@
+name: Build & Publish Container Image (GHCR)
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-omniscript-bundle:
+    name: Build OmniScript.bundle.zip from revire
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fireschnupfen/revire
+        uses: actions/checkout@v4
+        with:
+          repository: fireschnupfen/revire
+          path: revire
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build OmniScript AppBundle zip
+        shell: pwsh
+        run: ./revire/packages/revit-da-runner/dotnet/OmniScript/build-bundle.ps1
+
+      - name: Upload OmniScript.bundle.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omniscript-bundle
+          path: revire/packages/revit-da-runner/revit_da_runner/data/OmniScript.bundle.zip
+          if-no-files-found: error
+
+  publish-ghcr:
+    name: Build & Push Multi-Cloud Image to GHCR
+    needs: build-omniscript-bundle
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout revilay
+        uses: actions/checkout@v4
+
+      - name: Download baked OmniScript.bundle.zip into data/
+        uses: actions/download-artifact@v4
+        with:
+          name: omniscript-bundle
+          path: data/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

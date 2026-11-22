@@ -1,0 +1,193 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "appName": {
+      "type": "string",
+      "defaultValue": "[format('revilay-{0}', uniqueString(resourceGroup().id))]",
+      "metadata": {
+        "description": "Name of the Azure Container App."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for all resources."
+      }
+    },
+    "containerImage": {
+      "type": "string",
+      "defaultValue": "ghcr.io/fireschnupfen/revilay:latest",
+      "metadata": {
+        "description": "Public container image to deploy."
+      }
+    },
+    "apsClientId": {
+      "type": "string",
+      "metadata": {
+        "description": "Autodesk Platform Services (APS) Client ID."
+      }
+    },
+    "apsClientSecret": {
+      "type": "securestring",
+      "metadata": {
+        "description": "Autodesk Platform Services (APS) Client Secret."
+      }
+    },
+    "apsWebhookSecret": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Alphanumeric HMAC secret for APS Webhooks (auto-generated if left empty)."
+      }
+    },
+    "entraTenantId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional Microsoft Entra ID Tenant ID for Door 1 Bearer JWT verification."
+      }
+    },
+    "allowedEmailDomain": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional email domain restriction for Door 1 callers (e.g. yourcompany.com)."
+      }
+    },
+    "revilayApiKey": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional static API key for Door 1 CLI/CI callers (`x-api-key` header)."
+      }
+    }
+  },
+  "variables": {
+    "effectiveWebhookSecret": "[if(not(empty(parameters('apsWebhookSecret'))), parameters('apsWebhookSecret'), format('{0}{1}', uniqueString(resourceGroup().id, parameters('appName'), 'wh1'), uniqueString(subscription().id, parameters('appName'), 'wh2')))]",
+    "envName": "[format('{0}-env', parameters('appName'))]",
+    "baseEnv": [
+      {
+        "name": "PORT",
+        "value": "8080"
+      },
+      {
+        "name": "APS_CLIENT_ID",
+        "value": "[parameters('apsClientId')]"
+      },
+      {
+        "name": "APS_CLIENT_SECRET",
+        "secretRef": "aps-client-secret"
+      },
+      {
+        "name": "APS_WEBHOOK_SECRET",
+        "secretRef": "aps-webhook-secret"
+      },
+      {
+        "name": "REQUIRE_WEBHOOK_SIGNATURE",
+        "value": "true"
+      },
+      {
+        "name": "REVILAY_AUTO_BOOTSTRAP",
+        "value": "true"
+      },
+      {
+        "name": "ENTRA_TENANT_ID",
+        "value": "[parameters('entraTenantId')]"
+      },
+      {
+        "name": "ALLOWED_EMAIL_DOMAIN",
+        "value": "[parameters('allowedEmailDomain')]"
+      }
+    ],
+    "apiKeyEnv": [
+      {
+        "name": "REVILAY_API_KEY",
+        "secretRef": "revilay-api-key"
+      }
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('envName')]",
+      "location": "[parameters('location')]",
+      "properties": {}
+    },
+    {
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2024-03-01",
+      "name": "[parameters('appName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('envName'))]",
+        "configuration": {
+          "activeRevisionsMode": "Single",
+          "ingress": {
+            "external": true,
+            "targetPort": 8080,
+            "transport": "auto",
+            "allowInsecure": false
+          },
+          "secrets": [
+            {
+              "name": "aps-client-secret",
+              "value": "[parameters('apsClientSecret')]"
+            },
+            {
+              "name": "aps-webhook-secret",
+              "value": "[variables('effectiveWebhookSecret')]"
+            },
+            {
+              "name": "revilay-api-key",
+              "value": "[if(not(empty(parameters('revilayApiKey'))), parameters('revilayApiKey'), 'unused')]"
+            }
+          ]
+        },
+        "template": {
+          "containers": [
+            {
+              "name": "revilay",
+              "image": "[parameters('containerImage')]",
+              "resources": {
+                "cpu": 0.5,
+                "memory": "1Gi"
+              },
+              "env": "[if(not(empty(parameters('revilayApiKey'))), concat(variables('baseEnv'), variables('apiKeyEnv')), variables('baseEnv'))]",
+              "probes": [
+                {
+                  "type": "Liveness",
+                  "httpGet": {
+                    "path": "/api/health",
+                    "port": 8080
+                  },
+                  "initialDelaySeconds": 5,
+                  "periodSeconds": 30
+                }
+              ]
+            }
+          ],
+          "scale": {
+            "minReplicas": 0,
+            "maxReplicas": 5
+          }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "revilayBaseUrl": {
+      "type": "string",
+      "value": "[format('https://{0}', reference(resourceId('Microsoft.App/containerApps', parameters('appName')), '2024-03-01').configuration.ingress.fqdn)]"
+    },
+    "revilayWebhookUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/api/webhook', reference(resourceId('Microsoft.App/containerApps', parameters('appName')), '2024-03-01').configuration.ingress.fqdn)]"
+    }
+  }
+}
