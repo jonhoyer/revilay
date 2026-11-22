@@ -33,8 +33,8 @@ def test_revilay_init_wizard_non_interactive_writes_autodesk_native_env(tmp_path
     assert kv["APS_HUB_ID"] == "99999999-8888-7777-6666-555555555555"
     assert kv["APS_WEBHOOK_SECRET"].isalnum()
     assert len(kv["APS_WEBHOOK_SECRET"]) == 40
-    assert kv["REVILAY_API_KEY"].isalnum()
     assert kv["REQUIRE_WEBHOOK_SIGNATURE"] == "true"
+    assert "REVILAY_API_KEY" not in kv
     assert "ENTRA_TENANT_ID" not in kv
 
 

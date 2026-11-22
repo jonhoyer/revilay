@@ -21,17 +21,9 @@ param apsWebhookSecret string = ''
 @description('Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub.')
 param apsHubId string = ''
 
-@secure()
-@description('Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header).')
-param revilayApiKey string = ''
-
 var effectiveWebhookSecret = !empty(apsWebhookSecret)
   ? apsWebhookSecret
   : '${uniqueString(resourceGroup().id, appName, 'wh1')}${uniqueString(subscription().id, appName, 'wh2')}'
-
-var effectiveApiKey = !empty(revilayApiKey)
-  ? revilayApiKey
-  : '${uniqueString(resourceGroup().id, appName, 'ak1')}${uniqueString(subscription().id, appName, 'ak2')}'
 
 var envName = '${appName}-env'
 
@@ -63,10 +55,6 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'aps-webhook-secret'
           value: effectiveWebhookSecret
         }
-        {
-          name: 'revilay-api-key'
-          value: effectiveApiKey
-        }
       ]
     }
     template: {
@@ -94,10 +82,6 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'APS_WEBHOOK_SECRET'
               secretRef: 'aps-webhook-secret'
-            }
-            {
-              name: 'REVILAY_API_KEY'
-              secretRef: 'revilay-api-key'
             }
             {
               name: 'REQUIRE_WEBHOOK_SIGNATURE'

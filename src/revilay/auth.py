@@ -1,11 +1,9 @@
 """
-Two-Door Authentication for `revilay` (100% Autodesk-Native):
-  - Door 1 (`/api/run`, `/api/status`, `/api/webhooks`, `/api/whoami`):
+Two-Door Authentication for `revilay` (100% Autodesk-Native — Zero Static API Keys):
+  - Door 1 (`/api/run`, `/api/status`, `/api/webhooks`, `/api/whoami`, `/api/tasks/*`):
     Autodesk 3-Legged OAuth Bearer JWT (`Authorization: Bearer <token>`) verified via:
       1. JWT `exp` check + `client_id` pinning against `APS_CLIENT_ID` (Confused-Deputy defense)
       2. `GET https://api.aps.autodesk.com/userinfo` (`email_verified == True`, 5-min TTL cache)
-    *(Static `REVILAY_API_KEY` via `x-api-key` is used strictly for headless `/api/tasks/*` cron routes
-      and optional `/api/whoami` health checks.)*
   - Door 2 (`POST /api/webhook`):
     Fail-closed HMAC-SHA1 / HMAC-SHA256 verification of Autodesk's `x-adsk-signature` header
     computed over the exact raw HTTP request body bytes.
@@ -16,7 +14,6 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import hashlib
-import hmac
 import json
 import logging
 import time
@@ -177,10 +174,8 @@ def verify_autodesk_bearer_token(
 
 def authenticate_caller(
     request: Request,
-    *,
-    allow_api_key: bool = False,
 ) -> tuple[bool, Optional[CallerPrincipal], Optional[JSONResponse]]:
-    """Door 1 Authentication Guard for Autodesk 3-Legged OAuth callers (plus optional API key when `allow_api_key=True`)."""
+    """Door 1 Authentication Guard — strictly requires a verified Autodesk 3-Legged OAuth Bearer JWT."""
     config.load_env()
     client_ip = get_client_ip(request)
 
@@ -199,29 +194,6 @@ def authenticate_caller(
         )
         return False, None, json_error(f"Autodesk authentication failed: {err_reason}", status_code=status_code)
 
-    if allow_api_key:
-        configured_key = config.get_api_key()
-        provided_key = (
-            request.headers.get("x-api-key")
-            or request.headers.get("x-functions-key")
-            or ""
-        ).strip()
-        if provided_key:
-            if configured_key and hmac.compare_digest(configured_key, provided_key):
-                return (
-                    True,
-                    CallerPrincipal(sub="api-key-caller", email="api-key-caller", auth_type="api_key"),
-                    None,
-                )
-            audit.emit_audit_event(
-                "door1_api_key",
-                "rejected",
-                client_ip=client_ip,
-                resource=request.url.path,
-                detail="Invalid x-api-key.",
-            )
-            return False, None, json_error("Invalid API key.", status_code=401)
-
     audit.emit_audit_event(
         "door1_auth",
         "rejected",
@@ -238,40 +210,6 @@ def authenticate_caller(
             status_code=401,
         ),
     )
-
-
-def authenticate_task_api_key(request: Request) -> tuple[bool, Optional[CallerPrincipal], Optional[JSONResponse]]:
-    """Strict API-key guard for headless cron / maintenance endpoints (`/api/tasks/*`)."""
-    config.load_env()
-    configured_key = config.get_api_key()
-    client_ip = get_client_ip(request)
-    if not configured_key:
-        return (
-            False,
-            None,
-            json_error("Server does not have REVILAY_API_KEY configured for /api/tasks/*.", status_code=503),
-        )
-
-    provided_key = (
-        request.headers.get("x-api-key")
-        or request.headers.get("x-functions-key")
-        or ""
-    ).strip()
-    if provided_key and hmac.compare_digest(configured_key, provided_key):
-        return (
-            True,
-            CallerPrincipal(sub="api-key-caller", email="api-key-caller", auth_type="api_key"),
-            None,
-        )
-
-    audit.emit_audit_event(
-        "task_api_key",
-        "rejected",
-        client_ip=client_ip,
-        resource=request.url.path,
-        detail="Missing or invalid x-api-key on /api/tasks/*.",
-    )
-    return False, None, json_error("Valid `x-api-key` header required for /api/tasks/*.", status_code=401)
 
 
 async def get_raw_body(request: Request) -> bytes:

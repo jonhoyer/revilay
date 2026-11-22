@@ -71,7 +71,7 @@ One of the strongest adoption advantages of `revilay` is that **only one admin p
 ### Persona A: The Admin (`uvx revilay init`)
 Publish `revilay` to PyPI with an interactive setup helper (`uvx revilay init`):
 1. Prompts for `APS_CLIENT_ID` and `APS_CLIENT_SECRET` and immediately tests 2-legged OAuth against Autodesk.
-2. Generates a valid alphanumeric `APS_WEBHOOK_SECRET` (avoiding symbols/hyphens that Autodesk's `/webhooks/v1/tokens` rejects) and an optional `REVILAY_API_KEY`.
+2. Generates a valid alphanumeric `APS_WEBHOOK_SECRET` (avoiding symbols/hyphens that Autodesk's `/webhooks/v1/tokens` rejects).
 3. Optionally registers the HMAC secret and `OmniScript` AppBundle right away.
 4. Writes a ready-to-use `.env` file and prints copy-paste deploy commands for Azure, Cloud Run, or AWS.
 

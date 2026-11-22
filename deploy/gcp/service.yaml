@@ -30,8 +30,6 @@ spec:
               value: "REPLACE_WITH_APS_CLIENT_SECRET"
             - name: APS_WEBHOOK_SECRET
               value: "REPLACE_WITH_ALPHANUMERIC_WEBHOOK_SECRET"
-            - name: REVILAY_API_KEY
-              value: "REPLACE_WITH_TASK_API_KEY"
             - name: REQUIRE_WEBHOOK_SIGNATURE
               value: "true"
             - name: REVILAY_AUTO_BOOTSTRAP

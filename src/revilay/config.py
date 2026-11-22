@@ -131,12 +131,6 @@ def get_webhook_url() -> str:
     return _first_non_empty("REVILAY_WEBHOOK_URL", "AZURE_WEBHOOK_URL")
 
 
-def get_api_key() -> str:
-    """Static machine-to-machine API key for `/api/tasks/*` (`REVILAY_API_KEY` -> legacy `AZURE_FUNCTION_KEY`)."""
-    load_env()
-    return _first_non_empty("REVILAY_API_KEY", "AZURE_FUNCTION_KEY")
-
-
 def get_default_target_model() -> Optional[str]:
     load_env()
     return os.environ.get("DEFAULT_TARGET_MODEL", "").strip() or None
@@ -155,8 +149,8 @@ def get_github_token(explicit: Optional[str] = None) -> Optional[str]:
 
 
 def is_auth_configured() -> bool:
-    """True when Autodesk APS OAuth credentials (or static task API key) are configured."""
-    return bool(has_aps_credentials() or get_api_key())
+    """True when Autodesk APS OAuth credentials are configured."""
+    return has_aps_credentials()
 
 
 def is_auto_bootstrap_enabled() -> bool:

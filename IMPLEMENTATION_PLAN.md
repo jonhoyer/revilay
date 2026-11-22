@@ -12,7 +12,7 @@
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Project Admin / AI Agent (MCP)           Autodesk APS / ACC Cloud   │
 │  Door 1: Autodesk 3LO Bearer JWT          Door 2: x-adsk-signature   │
-│  (+ x-api-key for headless cron tasks)    (Fail-closed HMAC + Replay)│
+│  (ACC Project Admin RBAC — Zero API Keys) (Fail-closed HMAC + Replay)│
 └──────────────────┬───────────────────────────────────┬───────────────┘
                    │ /api/auth/*, /api/run             │ POST /api/webhook
                    │ /api/webhooks, /api/status        │ (sync, publish, version)
@@ -77,7 +77,7 @@ revilay/
 │   ├── app.py                  # FastAPI app, middlewares & HTTP route handlers
 │   ├── config.py               # Settings, fail-closed defaults & legacy env var fallbacks
 │   ├── oauth_relay.py          # Stateless HMAC-signed Autodesk OAuth relay (/api/auth/*)
-│   ├── auth.py                 # Door 1 (Autodesk JWT + /userinfo + API key) & Door 2 (HMAC)
+│   ├── auth.py                 # Door 1 (Autodesk JWT + /userinfo) & Door 2 (HMAC)
 │   ├── acc_authz.py            # Single-rule ACC Project Admin check & WorkItem ownership
 │   ├── security.py             # 1 MB body cap, Security Headers, SSRF URL guard & Replay dedup
 │   ├── audit.py                # Structured JSON audit logger with X-Request-ID correlationId
@@ -115,8 +115,8 @@ revilay/
 | `POST /api/webhooks` | Door 1 + **Project Admin** on target project | Registers/updates `sync`, `publish`, `file_version`, or `custom` webhooks (`X-Forwarded-*` callback auto-derivation, `pin_commit` support, stores `projectId` in `hookAttribute`). |
 | `DELETE /api/webhooks` *(+ `/{hook_id}`)* | Door 1 + **Project Admin** on hook's project | Verifies `projectAdmin == true` on the webhook's `projectId` before deleting single or bulk hooks. |
 | `POST /api/webhook` | Door 2 (Fail-Closed HMAC + Anti-Replay) | Verifies raw-body `x-adsk-signature`, enforces timestamp freshness + `sha256(raw_body)` replay dedup + `sync_guard`, and submits async WorkItem (`202`). |
-| `POST /api/tasks/refresh-token` | `REVILAY_API_KEY` (`x-api-key`) | Protected endpoint for external cron jobs to keep the server's 3LO `sync_with_central` token alive until APS SSA is used. |
-| `POST /api/tasks/bootstrap` | `REVILAY_API_KEY` (`x-api-key`) | Idempotently ensures OSS buckets, `OmniScript` AppBundle/Activity, and US/EMEA webhook HMAC token. |
+| `POST /api/tasks/refresh-token` | Door 1 + **Project Admin** | Refreshes the server's 3LO `sync_with_central` token in OSS (`?project_id=...`). |
+| `POST /api/tasks/bootstrap` | Door 1 + **Project Admin** | Idempotently ensures OSS buckets, `OmniScript` AppBundle/Activity, and US/EMEA webhook HMAC token. |
 
 ---
 
@@ -167,8 +167,8 @@ Supports any public or token-accessible HTTPS GitHub repository with an explicit
 | Webhook Replay Freshness | `WEBHOOK_MAX_AGE_SECONDS` | `600` (10 minutes) + 24h `sha256(raw_body)` dedup. |
 | Public Service Base URL | `REVILAY_BASE_URL` | Fallback: `AZURE_FUNCTION_URL`. |
 | Explicit Webhook Callback URL | `REVILAY_WEBHOOK_URL` | Auto-derived from `REVILAY_BASE_URL` or `X-Forwarded-*` headers. |
-| Headless Task / Cron API Key | `REVILAY_API_KEY` | Protects `/api/tasks/*` (`x-api-key` header). |
 | Max Request Payload Size | `MAX_REQUEST_BODY_BYTES` | `1048576` (1 MB). |
+| Per-IP Rate Limit | `RATE_LIMIT_PER_MINUTE` | `120` requests/min (`0` disables). |
 | Dev Error Tracebacks | `EXPOSE_ERROR_DETAILS` | `false` (default). |
 | Startup APS Self-Bootstrap | `REVILAY_AUTO_BOOTSTRAP` | `false` (`true` in cloud deploy templates). |
 | Private GitHub Script Access | `GITHUB_TOKEN` | Fallback: `GH_TOKEN`. |

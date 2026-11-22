@@ -48,18 +48,10 @@
       "metadata": {
         "description": "Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub."
       }
-    },
-    "revilayApiKey": {
-      "type": "securestring",
-      "defaultValue": "",
-      "metadata": {
-        "description": "Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header)."
-      }
     }
   },
   "variables": {
     "effectiveWebhookSecret": "[if(not(empty(parameters('apsWebhookSecret'))), parameters('apsWebhookSecret'), format('{0}{1}', uniqueString(resourceGroup().id, parameters('appName'), 'wh1'), uniqueString(subscription().id, parameters('appName'), 'wh2')))]",
-    "effectiveApiKey": "[if(not(empty(parameters('revilayApiKey'))), parameters('revilayApiKey'), format('{0}{1}', uniqueString(resourceGroup().id, parameters('appName'), 'ak1'), uniqueString(subscription().id, parameters('appName'), 'ak2')))]",
     "envName": "[format('{0}-env', parameters('appName'))]"
   },
   "resources": [
@@ -96,10 +88,6 @@
             {
               "name": "aps-webhook-secret",
               "value": "[variables('effectiveWebhookSecret')]"
-            },
-            {
-              "name": "revilay-api-key",
-              "value": "[variables('effectiveApiKey')]"
             }
           ]
         },
@@ -128,10 +116,6 @@
                 {
                   "name": "APS_WEBHOOK_SECRET",
                   "secretRef": "aps-webhook-secret"
-                },
-                {
-                  "name": "REVILAY_API_KEY",
-                  "secretRef": "revilay-api-key"
                 },
                 {
                   "name": "REQUIRE_WEBHOOK_SIGNATURE",

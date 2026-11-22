@@ -15,7 +15,7 @@ A single hardened non-root container image (`ghcr.io/fireschnupfen/revilay:lates
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Project Admin / AI Agent (MCP)           Autodesk APS / ACC Cloud   │
 │  Door 1: Autodesk 3LO Bearer JWT          Door 2: x-adsk-signature   │
-│  (+ x-api-key for headless /api/tasks/*)  (Fail-closed HMAC + Replay)│
+│  (ACC Project Admin RBAC — Zero API Keys) (Fail-closed HMAC + Replay)│
 └──────────────────┬───────────────────────────────────┬───────────────┘
                    │ /api/auth/*, /api/run             │ POST /api/webhook
                    │ /api/webhooks, /api/status        │ (sync, publish, version)
@@ -57,7 +57,7 @@ A single hardened non-root container image (`ghcr.io/fireschnupfen/revilay:lates
 3. Authorize the Client ID in **ACC Account Admin → Settings → Custom Integrations**.
 
 ### 2. Admin Setup Wizard (`revilay init`)
-Generate a `.env` file (with compliant alphanumeric `APS_WEBHOOK_SECRET` and `REVILAY_API_KEY`), verify 2-legged OAuth, and register your HMAC secret across `US` and `EMEA`:
+Generate a `.env` file (with a compliant alphanumeric `APS_WEBHOOK_SECRET`), verify 2-legged OAuth, and register your HMAC secret across `US` and `EMEA`:
 
 ```bash
 uvx revilay init
@@ -118,7 +118,7 @@ docker compose up -d
 
 ### Recommended Edge & Backend Best Practices
 1. **Cloudflare WAF Rate-Limiting ("Denial of Wallet" Protection):** In addition to the built-in `5`-instance autoscale caps in `deploy/*`, point a custom domain (`revilay.yourcompany.com`) through Cloudflare with a WAF rate-limiting rule (e.g. `30 requests / minute / IP` on `/api/*`) so L7 request floods are dropped at the edge before invoking your container.
-2. **Cloud Secret Managers:** Mount `APS_CLIENT_SECRET`, `APS_WEBHOOK_SECRET`, and `REVILAY_API_KEY` from Google Secret Manager, Azure Key Vault, or AWS Secrets Manager.
+2. **Cloud Secret Managers:** Mount `APS_CLIENT_SECRET` and `APS_WEBHOOK_SECRET` from Google Secret Manager, Azure Key Vault, or AWS Secrets Manager.
 3. **Least-Privilege Service Account for `sync_with_central=True`:** Use an **APS Secure Service Account (SSA)** or a dedicated bot Autodesk user (`revilay-bot@company.com`) invited *only* to projects where automated model write-back is desired — never a Hub Admin's personal account.
 
 ---
@@ -137,8 +137,8 @@ docker compose up -d
 | `POST /api/webhooks` | Door 1 + **Project Admin** | Registers/updates `sync`, `publish`, `file_version`, or `custom` webhooks (`pin_commit` optional). |
 | `DELETE /api/webhooks` *(+ `/{hook_id}`)* | Door 1 + **Project Admin** | Verifies `projectAdmin == true` on the hook's project before deleting. |
 | `POST /api/webhook` | Door 2 (HMAC + Anti-Replay) | Verifies raw-body `x-adsk-signature`, replay freshness/dedup, and `sync_guard`; dispatches async DA run (`202`). |
-| `POST /api/tasks/refresh-token` | `REVILAY_API_KEY` | Headless cron endpoint to refresh the server's 3LO `sync_with_central` token in OSS. |
-| `POST /api/tasks/bootstrap` | `REVILAY_API_KEY` | Idempotently bootstraps OSS buckets, `OmniScript` AppBundle/Activity, and US/EMEA webhook HMAC token. |
+| `POST /api/tasks/refresh-token` | Door 1 + **Project Admin** | Refreshes the server's 3LO `sync_with_central` token in OSS (`?project_id=...`). |
+| `POST /api/tasks/bootstrap` | Door 1 + **Project Admin** | Idempotently bootstraps OSS buckets, `OmniScript` AppBundle/Activity, and US/EMEA webhook HMAC token. |
 
 ---
 

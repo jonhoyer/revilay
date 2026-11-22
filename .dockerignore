@@ -15,7 +15,7 @@ deploy
 .env
 .env.*
 !.env.example
-.entra_token_cache.json
+.revilay_aps_token_cache.json
 .token_cache.json
 *.rvt
 *.md

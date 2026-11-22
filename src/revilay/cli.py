@@ -1,8 +1,8 @@
 """
 Unified CLI entrypoint (`revilay`) providing:
   - `revilay init`     : Interactive admin setup wizard (validates APS OAuth, generates compliant
-                         alphanumeric `APS_WEBHOOK_SECRET` + `REVILAY_API_KEY`, writes `.env`,
-                         and prints Cloud Run / Container Apps / AWS Lambda deploy commands).
+                         alphanumeric `APS_WEBHOOK_SECRET`, writes `.env`, and prints Cloud Run /
+                         Container Apps / AWS Lambda / Self-Hosted deploy commands).
   - `revilay login`    : Sign in with your Autodesk Account via `/api/auth/login`.
   - `revilay whoami`   : Verify Autodesk authentication against `GET /api/whoami`.
   - `revilay serve`    : Run the FastAPI + Uvicorn HTTP service locally.
@@ -98,8 +98,6 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
         if entered_hub:
             aps_hub_id = entered_hub[2:] if entered_hub.lower().startswith("b.") else entered_hub
 
-    api_key = config.get_api_key() or generate_alphanumeric_secret(40)
-
     do_register_secret = args.register_secret
     if not args.non_interactive and not args.skip_verify and not do_register_secret:
         reg_ans = input("4. Register APS_WEBHOOK_SECRET with Autodesk APS (US & EMEA) right now? [Y/n]: ").strip().lower()
@@ -117,7 +115,6 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
         f"APS_CLIENT_SECRET={csecret}",
         f"APS_WEBHOOK_SECRET={webhook_secret}",
         "REQUIRE_WEBHOOK_SIGNATURE=true",
-        f"REVILAY_API_KEY={api_key}",
         "REVILAY_AUTO_BOOTSTRAP=true",
     ]
     if aps_hub_id:

@@ -220,7 +220,6 @@ def _build_auth_headers(
     endpoint_url: str,
     *,
     service_url: Optional[str] = None,
-    api_key: Optional[str] = None,
     bearer_token: Optional[str] = None,
     use_bearer: bool = True,
 ) -> dict[str, str]:
@@ -230,10 +229,6 @@ def _build_auth_headers(
         tok = get_autodesk_bearer_token(service_url=service_url or endpoint_url, interactive_fallback=True)
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
-
-    key = (api_key or "").strip()
-    if key:
-        headers["x-api-key"] = key
 
     return headers
 

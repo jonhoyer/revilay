@@ -31,7 +31,6 @@ from . import (
 )
 from .auth import (
     authenticate_caller,
-    authenticate_task_api_key,
     get_client_ip,
     get_raw_body,
     json_error,
@@ -147,8 +146,8 @@ def auth_refresh_http(raw_body: bytes = Depends(get_raw_body)) -> JSONResponse:
 
 @app.get("/api/whoami")
 def whoami(request: Request) -> JSONResponse:
-    """Verify caller's Autodesk 3-Legged OAuth token (or headless API key)."""
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=True)
+    """Verify caller's Autodesk 3-Legged OAuth token."""
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -386,7 +385,7 @@ def run_pipeline_http(
     if "hook" in body and "payload" in body and "script" not in body:
         return _handle_webhook_callback(request, raw_body)
 
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -510,7 +509,7 @@ def run_pipeline_http(
 @app.get("/api/status/{workitem_id}")
 def get_workitem_status(workitem_id: str, request: Request) -> JSONResponse:
     """Poll the status of a Design Automation WorkItem (restricted to WorkItem owner or Project Admin)."""
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -602,7 +601,7 @@ def get_workitem_status(workitem_id: str, request: Request) -> JSONResponse:
 
 @app.get("/api/webhooks")
 def list_webhooks_http(request: Request) -> JSONResponse:
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -634,7 +633,7 @@ def create_webhook_http(
     raw_body: bytes = Depends(get_raw_body),
 ) -> JSONResponse:
     client_ip = get_client_ip(request)
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -902,7 +901,7 @@ def delete_webhooks_http(
     raw_body: bytes = Depends(get_raw_body),
 ) -> JSONResponse:
     client_ip = get_client_ip(request)
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -1010,7 +1009,7 @@ def delete_webhooks_http(
 @app.delete("/api/webhooks/{hook_id}")
 def delete_webhook_by_id_http(hook_id: str, request: Request) -> JSONResponse:
     client_ip = get_client_ip(request)
-    auth_ok, caller, auth_err_resp = authenticate_caller(request, allow_api_key=False)
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -1029,11 +1028,37 @@ def delete_webhook_by_id_http(hook_id: str, request: Request) -> JSONResponse:
 
 
 @app.post("/api/tasks/refresh-token")
-def refresh_3lo_token_http(request: Request) -> JSONResponse:
-    """API-key protected HTTP route (`POST /api/tasks/refresh-token`) for external schedulers/crons."""
-    auth_ok, caller, auth_err_resp = authenticate_task_api_key(request)
+def refresh_3lo_token_http(
+    request: Request,
+    raw_body: bytes = Depends(get_raw_body),
+) -> JSONResponse:
+    """Autodesk 3LO + Project Admin protected route (`POST /api/tasks/refresh-token`)."""
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
+
+    body: dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+
+    try:
+        clean_pid, region = acc_authz.extract_project_context(
+            body.get("model") or body.get("url"),
+            explicit_project_id=request.query_params.get("project_id") or body.get("project_id") or body.get("projectId"),
+            explicit_region=request.query_params.get("region") or body.get("region"),
+        )
+    except ValueError as exc:
+        return json_error(str(exc), status_code=400)
+
+    admin_ok, admin_err = acc_authz.verify_project_admin(clean_pid, caller.email, region=region)
+    if not admin_ok:
+        audit.emit_audit_event("task_refresh_token", "denied", caller_sub=caller.sub, caller_email=caller.email, project_id=clean_pid)
+        return json_error(admin_err or "Project Administrator permission required.", status_code=403)
 
     cid, csecret = config.get_aps_credentials()
     if not cid or not csecret:
@@ -1050,7 +1075,7 @@ def refresh_3lo_token_http(request: Request) -> JSONResponse:
             )
 
         refreshed = runner.refresh_3legged_token(cid, csecret, refresh_tok, token_2legged=token_2legged)
-        audit.emit_audit_event("task_refresh_token", "allowed", caller_sub=caller.sub)
+        audit.emit_audit_event("task_refresh_token", "allowed", caller_sub=caller.sub, caller_email=caller.email, project_id=clean_pid)
         return JSONResponse(
             content={
                 "status": "ok",
@@ -1069,8 +1094,8 @@ def bootstrap_aps_http(
     request: Request,
     raw_body: bytes = Depends(get_raw_body),
 ) -> JSONResponse:
-    """API-key protected HTTP route (`POST /api/tasks/bootstrap`) to bootstrap APS buckets, AppBundle & HMAC token."""
-    auth_ok, caller, auth_err_resp = authenticate_task_api_key(request)
+    """Autodesk 3LO + Project Admin protected route (`POST /api/tasks/bootstrap`) to bootstrap APS buckets, AppBundle & HMAC token."""
+    auth_ok, caller, auth_err_resp = authenticate_caller(request)
     if not auth_ok or caller is None:
         return auth_err_resp  # type: ignore[return-value]
 
@@ -1084,6 +1109,20 @@ def bootstrap_aps_http(
             body = {}
 
     try:
+        clean_pid, region = acc_authz.extract_project_context(
+            body.get("model") or body.get("url"),
+            explicit_project_id=request.query_params.get("project_id") or body.get("project_id") or body.get("projectId"),
+            explicit_region=request.query_params.get("region") or body.get("region"),
+        )
+    except ValueError as exc:
+        return json_error(str(exc), status_code=400)
+
+    admin_ok, admin_err = acc_authz.verify_project_admin(clean_pid, caller.email, region=region)
+    if not admin_ok:
+        audit.emit_audit_event("task_bootstrap", "denied", caller_sub=caller.sub, caller_email=caller.email, project_id=clean_pid)
+        return json_error(admin_err or "Project Administrator permission required.", status_code=403)
+
+    try:
         result = bootstrap.bootstrap_aps(
             ensure_da=bool(body.get("ensure_da", True)),
             ensure_webhook_secret=bool(body.get("ensure_webhook_secret", True)),
@@ -1091,7 +1130,7 @@ def bootstrap_aps_http(
             force=bool(body.get("force", False)),
         )
         result["caller"] = caller.email
-        audit.emit_audit_event("task_bootstrap", "allowed", caller_sub=caller.sub)
+        audit.emit_audit_event("task_bootstrap", "allowed", caller_sub=caller.sub, caller_email=caller.email, project_id=clean_pid)
         return JSONResponse(content=result, status_code=200)
     except Exception as exc:
         return _sanitized_500_response(exc, context_label="POST /api/tasks/bootstrap")

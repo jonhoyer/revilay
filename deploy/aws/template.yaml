@@ -20,11 +20,6 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub.
-  RevilayApiKey:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header).
 
 Resources:
   RevilayFunction:
@@ -50,7 +45,6 @@ Resources:
           REQUIRE_WEBHOOK_SIGNATURE: "true"
           REVILAY_AUTO_BOOTSTRAP: "true"
           APS_HUB_ID: !Ref ApsHubId
-          REVILAY_API_KEY: !Ref RevilayApiKey
     Metadata:
       Dockerfile: Dockerfile
       DockerContext: .

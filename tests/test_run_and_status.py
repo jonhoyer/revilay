@@ -80,9 +80,8 @@ def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch:
     assert r_err.status_code == 422
 
 
-def test_api_status_polling_and_task_api_key_routes(monkeypatch: pytest.MonkeyPatch):
+def test_api_status_polling_and_project_admin_task_routes(monkeypatch: pytest.MonkeyPatch):
     headers = setup_autodesk_caller(monkeypatch, sub="SUB-1", email="admin@acme.com")
-    monkeypatch.setenv("REVILAY_API_KEY", "cron-secret-key")
     monkeypatch.setenv("APS_WEBHOOK_SECRET", "ValidSecret999")
     client = TestClient(app)
 
@@ -113,16 +112,19 @@ def test_api_status_polling_and_task_api_key_routes(monkeypatch: pytest.MonkeyPa
     assert r_done.json()["result"] == {"roomsUpdated": 12}
     assert r_done.json()["resultDownloadUrl"] == "https://s3.amazonaws.com/signed/result.rvt"
 
-    # /api/tasks/* rejects callers without x-api-key (even with valid Autodesk Bearer token!)
-    assert client.post("/api/tasks/refresh-token", headers=headers).status_code == 401
+    # /api/tasks/* requires Autodesk Bearer JWT + active Project Admin on the target ACC project
+    assert client.post("/api/tasks/refresh-token").status_code == 401
+    monkeypatch.setattr(acc_authz, "verify_project_admin", lambda *_a, **_kw: (False, "Not Project Admin"))
+    assert client.post(f"/api/tasks/refresh-token?project_id={PROJ_ID}", headers=headers).status_code == 403
 
+    monkeypatch.setattr(acc_authz, "verify_project_admin", lambda *_a, **_kw: (True, None))
     monkeypatch.setattr(runner_auth, "_load_cloud_token_cache", lambda *_a, **_kw: {"refresh_token": "rt-old"})
     monkeypatch.setattr(
         runner,
         "refresh_3legged_token",
         lambda *_a, **_kw: {"access_token": "at-new", "refresh_token": "rt-new", "expires_at": 1999999999},
     )
-    r_refresh = client.post("/api/tasks/refresh-token", headers={"x-api-key": "cron-secret-key"})
+    r_refresh = client.post(f"/api/tasks/refresh-token?project_id={PROJ_ID}", headers=headers)
     assert r_refresh.status_code == 200
     assert r_refresh.json()["expiresAt"] == 1999999999
 
@@ -137,6 +139,6 @@ def test_api_status_polling_and_task_api_key_routes(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(webhooks, "configure_webhook_secret", lambda **_kw: {"US": "created", "EMEA": "created"})
 
-    r_boot = client.post("/api/tasks/bootstrap", headers={"x-api-key": "cron-secret-key"}, json={})
+    r_boot = client.post("/api/tasks/bootstrap", headers=headers, json={"project_id": PROJ_ID})
     assert r_boot.status_code == 200
     assert r_boot.json()["appBundleId"] == "myapp.OmniScript+prod"

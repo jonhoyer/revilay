@@ -116,7 +116,6 @@ def resolve_webhook_script_mode(
 
 def resolve_default_callback_url(
     callback_url: Optional[str] = None,
-    function_key: Optional[str] = None,
 ) -> str:
     """Resolve the public webhook callback URL pointing to `revilay` (`/api/webhook`)."""
     config.load_env()
@@ -143,10 +142,6 @@ def resolve_default_callback_url(
             "Note: APS Webhooks requires a publicly reachable HTTPS URL (Cloud Run, Azure Container Apps, "
             "AWS Lambda Function URL, or an HTTPS tunnel; 'localhost' is rejected by Autodesk)."
         )
-
-    if function_key and "code=" not in url and "azurewebsites.net" in url:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}code={urllib.parse.quote(function_key, safe='')}"
 
     return url
 
