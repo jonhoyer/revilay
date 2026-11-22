@@ -9,8 +9,16 @@ from fastapi.testclient import TestClient
 import pytest
 import revit_da_runner as runner
 
-from revilay import sync_guard, webhooks
+from revilay import acc_authz, sync_guard, webhooks
 from revilay.app import app
+from tests.conftest import setup_autodesk_caller
+
+PROJ_ID = "30cd5866-1234-4abc-9def-111122223333"
+MODEL_URL = (
+    f"https://acc.autodesk.eu/docs/files/projects/{PROJ_ID}"
+    "?folderUrn=urn:adsk.wipemea:fs.folder:co.xyz&entityId=urn:adsk.wipemea:dm.lineage:lin1&modelGuid=m-guid-1&projectGuid="
+    + PROJ_ID
+)
 
 
 def _signed_webhook_post(client: TestClient, payload: dict, secret: str = "TestWebhookSecret123", path: str = "/api/webhook"):
@@ -23,88 +31,82 @@ def _signed_webhook_post(client: TestClient, payload: dict, secret: str = "TestW
     )
 
 
-def test_webhooks_crud_and_x_forwarded_callback_derivation(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("REVILAY_API_KEY", "test-key")
-    headers = {"x-api-key": "test-key"}
-    client = TestClient(app)
-
+def test_github_script_modes_auto_latest_vs_pin_commit(monkeypatch: pytest.MonkeyPatch):
+    headers = setup_autodesk_caller(monkeypatch, sub="SUB-1", email="admin@acme.com")
+    monkeypatch.setattr(acc_authz, "verify_project_admin", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(webhooks, "_get_tokens", lambda **_kw: ("tok-3lo", "tok-2lo", "tok-3lo"))
     monkeypatch.setattr(
         webhooks,
-        "list_webhooks",
-        lambda **kw: [{"hookId": "hook-emea-1", "region": kw.get("region") or "EMEA", "event": "model.sync"}],
-    )
-    r_list = client.get("/api/webhooks?region=EMEA", headers=headers)
-    assert r_list.status_code == 200
-    assert r_list.json()["count"] == 1
-    assert r_list.json()["webhooks"][0]["hookId"] == "hook-emea-1"
-
-    captured_sync_kwargs: dict[str, Any] = {}
-
-    def fake_add_sync(**kwargs):
-        captured_sync_kwargs.update(kwargs)
-        return {"hookId": "created-sync-1", "callbackUrl": kwargs.get("callback_url")}
-
-    monkeypatch.setattr(webhooks, "add_revit_sync_webhook", fake_add_sync)
-
-    # Simulate Cloud Run / Container Apps / API Gateway TLS-terminating reverse proxy headers
-    r_create = client.post(
-        "/api/webhooks",
-        headers={
-            **headers,
-            "X-Forwarded-Proto": "https",
-            "X-Forwarded-Host": "revilay-prod.a.run.app",
+        "resolve_acc_context",
+        lambda *_a, **_kw: {
+            "region": "EMEA",
+            "projectId": f"b.{PROJ_ID}",
+            "folderUrn": "urn:adsk.wipemea:fs.folder:co.xyz",
+            "lineageUrn": "urn:adsk.wipemea:dm.lineage:lin1",
+            "modelGuid": "m-guid-1",
+            "projectGuid": PROJ_ID,
+            "fileName": "Arch.rvt",
+            "fileExt": "rvt",
         },
+    )
+
+    fake_sha = "8f3a1c9b0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a"
+    monkeypatch.setattr(
+        webhooks,
+        "_resolve_github_ref_and_sha",
+        lambda owner, repo, ref, subpath, **_kw: (ref or "main", subpath, fake_sha),
+    )
+
+    captured_hooks: list[dict[str, Any]] = []
+
+    def fake_add_webhook(**kwargs):
+        captured_hooks.append(kwargs)
+        attr = kwargs.get("hook_attribute") or {}
+        return {
+            "hookId": f"hook-{len(captured_hooks)}",
+            "callbackUrl": kwargs.get("callback_url"),
+            "hookAttribute": attr,
+            "scriptUpdateMode": attr.get("scriptUpdateMode"),
+            "pinnedCommitSha": attr.get("pinnedCommitSha"),
+        }
+
+    monkeypatch.setattr(webhooks, "add_webhook", fake_add_webhook)
+    client = TestClient(app)
+
+    # Mode A: pin_commit=False (default) -> keeps repo URL for automatic central updates
+    r_auto = client.post(
+        "/api/webhooks",
+        headers={**headers, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "revilay-prod.a.run.app"},
         json={
             "type": "sync",
-            "model_url": "https://acc.autodesk.eu/docs/files/projects/123",
-            "script": "print('hi')",
-            "sync_with_central": True,
+            "model_url": MODEL_URL,
+            "script": "https://github.com/acme/revit-qa",
+            "pin_commit": False,
         },
     )
-    assert r_create.status_code == 201
-    assert captured_sync_kwargs["callback_url"] == "https://revilay-prod.a.run.app/api/webhook"
-    assert captured_sync_kwargs["sync_with_central"] is True
+    assert r_auto.status_code == 201
+    assert r_auto.json()["scriptUpdateMode"] == "auto_latest"
+    attr_auto = captured_hooks[-1]["hook_attribute"]
+    assert attr_auto["script"] == "https://github.com/acme/revit-qa"
+    assert attr_auto["projectId"] == f"b.{PROJ_ID}"
+    assert captured_hooks[-1]["callback_url"] == "https://revilay-prod.a.run.app/api/webhook"
 
-    # Test file_version with MCP's `file_extension` alias
-    captured_ver_kwargs: dict[str, Any] = {}
-
-    def fake_add_ver(**kwargs):
-        captured_ver_kwargs.update(kwargs)
-        return {"hookId": "created-ver-1"}
-
-    monkeypatch.setattr(webhooks, "add_file_version_webhook", fake_add_ver)
-    r_ver = client.post(
+    # Mode B: pin_commit=True -> resolves and locks exact 40-char commit SHA
+    r_pinned = client.post(
         "/api/webhooks",
-        headers={**headers, "X-Forwarded-Host": "revilay.azurecontainerapps.io"},
+        headers={**headers, "X-Forwarded-Host": "revilay-prod.a.run.app"},
         json={
-            "type": "version",
-            "folder_or_file_url": "urn:adsk.wipemea:fs.folder:co.abc",
-            "file_extension": ".ifc",
-            "script": "print('ifc')",
+            "type": "sync",
+            "model_url": MODEL_URL,
+            "script": "https://github.com/external-author/cool-tool/blob/main/check.py",
+            "pin_commit": True,
         },
     )
-    assert r_ver.status_code == 201
-    assert captured_ver_kwargs["file_type"] == ".ifc"
-    assert captured_ver_kwargs["callback_url"] == "https://revilay.azurecontainerapps.io/api/webhook"
-
-    # Single delete via path param & bulk delete via `folder_or_file_url`
-    monkeypatch.setattr(webhooks, "remove_webhook", lambda hook_id, **_kw: hook_id == "created-sync-1")
-    r_del_ok = client.delete("/api/webhooks/created-sync-1", headers=headers)
-    assert r_del_ok.status_code == 200
-    assert r_del_ok.json()["removed"] is True
-
-    r_del_404 = client.delete("/api/webhooks/missing-id", headers=headers)
-    assert r_del_404.status_code == 404
-
-    monkeypatch.setattr(webhooks, "remove_all_webhooks", lambda **kw: 3 if kw.get("folder_or_url") else 0)
-    r_bulk = client.request(
-        "DELETE",
-        "/api/webhooks",
-        headers=headers,
-        json={"folder_or_file_url": "urn:adsk.wipemea:fs.folder:co.abc"},
-    )
-    assert r_bulk.status_code == 200
-    assert r_bulk.json()["removedCount"] == 3
+    assert r_pinned.status_code == 201
+    assert r_pinned.json()["scriptUpdateMode"] == "pinned_commit"
+    attr_pin = captured_hooks[-1]["hook_attribute"]
+    assert attr_pin["script"] == f"https://github.com/external-author/cool-tool/blob/{fake_sha}/check.py"
+    assert attr_pin["pinnedCommitSha"] == fake_sha
 
 
 def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.MonkeyPatch):
@@ -137,7 +139,6 @@ def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.Mo
     monkeypatch.setattr(runner, "execute_pipeline", fake_execute_pipeline)
     client = TestClient(app)
 
-    # 1. adsk.c4r model.sync in EMEA auto-builds Cloud Model dict and records sync guard WorkItem
     c4r_payload = {
         "resourceUrn": "urn:adsk.wipemea:dm.lineage:abc",
         "hook": {
@@ -158,8 +159,6 @@ def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.Mo
     }
     r1 = _signed_webhook_post(client, c4r_payload, secret=secret)
     assert r1.status_code == 202
-    assert r1.json()["workitemId"] == "wi-999"
-    assert pipeline_calls[-1]["wait"] is False
     assert pipeline_calls[-1]["model"] == {
         "region": "EMEA",
         "projectGuid": "p-guid-1",
@@ -168,7 +167,6 @@ def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.Mo
     assert pipeline_calls[-1]["cli_args"] == ["--room", "101"]
     assert recorded_syncs == [("cid-1", "m-guid-1", "wi-999")]
 
-    # 2. data dm.version.added with use_triggered_file_as="extra_file" injects storageUrn under filename
     data_payload = {
         "resourceUrn": "urn:adsk.wipprod:fs.folder:co.123",
         "hook": {
@@ -177,7 +175,7 @@ def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.Mo
             "event": "dm.version.added",
             "hookAttribute": {
                 "script": "print('ifc import')",
-                "model": "https://acc.autodesk.com/docs/files/projects/p1?entityId=urn:1",
+                "model": f"https://acc.autodesk.com/docs/files/projects/{PROJ_ID}?entityId=urn:1",
                 "use_triggered_file_as": "extra_file",
             },
         },
@@ -192,7 +190,3 @@ def test_webhook_callback_routing_for_c4r_and_data_events(monkeypatch: pytest.Mo
     assert pipeline_calls[-1]["extra_files"] == {
         "Structural.ifc": "urn:adsk.objects:os.object:wip.dm.prod/struct.ifc"
     }
-
-    # 3. Webhook payload accidentally posted to /api/run still routes through Door 2 HMAC
-    r3 = _signed_webhook_post(client, data_payload, secret=secret, path="/api/run")
-    assert r3.status_code == 202

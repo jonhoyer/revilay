@@ -1,0 +1,22 @@
+{
+    email {$ACME_EMAIL}
+}
+
+{$REVILAY_DOMAIN} {
+    # Enforce 1 MB max request body at the TLS reverse-proxy edge
+    request_body {
+        max_size 1MB
+    }
+
+    # Strict Transport Security & TLS hardening headers
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+
+    # Forward traffic over the isolated internal Docker network to revilay
+    reverse_proxy revilay:8080 {
+        health_uri /api/health
+        health_interval 30s
+    }
+}

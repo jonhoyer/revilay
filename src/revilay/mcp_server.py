@@ -4,35 +4,20 @@ revilay Standalone Thin MCP Server (`revilay-mcp` / `.agents/plugins/revilay/mcp
 100% self-contained (Python 3 standard library only — zero external dependencies or local
 `APS_CLIENT_ID` / `APS_CLIENT_SECRET` required; upgrades to `FastMCP` automatically if `mcp` is installed).
 
-Can be launched via `uvx --from revilay revilay-mcp` or dropped into any workspace inside
-`.agents/plugins/revilay/mcp_server.py`.
-
-Exposes Autodesk Platform Services (APS) Design Automation for Revit 2026 and ACC Webhooks
-as Model Context Protocol (MCP) tools:
-  1. `run_revit_script`          : Run Python code (including inline scripts) on a Revit model
-  2. `list_webhooks`             : List active ACC / BIM 360 webhooks across US & EMEA
-  3. `add_revit_sync_webhook`    : Trigger a script on Revit Cloud Model sync (`adsk.c4r` / `model.sync`)
-  4. `add_revit_publish_webhook` : Trigger a script on Revit Cloud Model publish (`adsk.c4r` / `model.publish`)
-  5. `add_file_version_webhook`  : Trigger a script on ACC folder file upload (`data` / `dm.version.added`)
-  6. `remove_webhook`            : Delete a webhook by `hookId`
-  7. `remove_all_webhooks`       : Bulk-delete webhooks by model/folder URL, event, or region
-  8. `check_auth_status`         : Check Microsoft Entra ID / API key eligibility (`/api/whoami`)
+Authenticates callers natively with their **Autodesk Account** via `revilay`'s stateless OAuth relay
+(`/api/auth/login` -> `/api/auth/refresh`), enforcing ACC Project Administrator permissions per project.
 """
 
 from __future__ import annotations
 
-import base64
 import contextlib
-import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
 import re
 import secrets
-import shutil
 import socket
-import subprocess
 import sys
 import textwrap
 import time
@@ -44,15 +29,10 @@ import urllib.request
 import webbrowser
 
 DEFAULT_REVILAY_URL = "http://localhost:8080/api/run"
-DEFAULT_ENTRA_PUBLIC_CLIENT_ID = "04b07795-8ddb-461a-bbee-02f9e1bf7b46"
-DEFAULT_ENTRA_SCOPE = "https://management.core.windows.net//user_impersonation openid email profile offline_access"
-
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE_DIR = os.getcwd()
-HOME_TOKEN_CACHE_PATH = os.path.join(os.path.expanduser("~"), ".revilay_entra_token_cache.json")
-LEGACY_HOME_TOKEN_CACHE_PATH = os.path.join(os.path.expanduser("~"), ".omniscript_entra_token_cache.json")
-LOCAL_TOKEN_CACHE_PATH = os.path.join(WORKSPACE_DIR, ".entra_token_cache.json")
-_ENTRA_TOKEN_CACHE: Dict[str, Any] = {"token": None, "expires_at": 0.0}
+HOME_TOKEN_CACHE_PATH = os.path.join(os.path.expanduser("~"), ".revilay_aps_token_cache.json")
+_APS_TOKEN_CACHE: Dict[str, Any] = {"token": None, "expires_at": 0.0}
 
 
 def _load_dotenv() -> None:
@@ -87,299 +67,186 @@ def _first_env(*names: str) -> str:
     return ""
 
 
-def _inspect_jwt_claims(token: str) -> dict:
-    if not token or "." not in token:
-        return {}
-    parts = token.strip().split(".")
-    if len(parts) != 3:
-        return {}
-    try:
-        padded = parts[1] + "=" * (-len(parts[1]) % 4)
-        return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    except Exception:
-        return {}
-
-
-def _load_local_entra_cache() -> Optional[dict]:
-    for path in (LOCAL_TOKEN_CACHE_PATH, HOME_TOKEN_CACHE_PATH, LEGACY_HOME_TOKEN_CACHE_PATH):
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if path != HOME_TOKEN_CACHE_PATH and not os.path.isfile(HOME_TOKEN_CACHE_PATH):
-                    try:
-                        with open(HOME_TOKEN_CACHE_PATH, "w", encoding="utf-8") as hf:
-                            json.dump(data, hf, indent=2)
-                    except Exception:
-                        pass
-                return data
-            except Exception:
-                pass
-    return None
-
-
-def _save_local_entra_cache(token_data: dict) -> None:
-    for path in (HOME_TOKEN_CACHE_PATH, LOCAL_TOKEN_CACHE_PATH):
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(token_data, f, indent=2)
-        except Exception:
-            pass
-
-
-def _refresh_entra_token(
-    refresh_token: str,
-    tenant_id: Optional[str] = None,
-    client_id: Optional[str] = None,
-    scope: Optional[str] = None,
-) -> dict:
-    authority_tenant = tenant_id or "organizations"
-    cid = client_id or DEFAULT_ENTRA_PUBLIC_CLIENT_ID
-    target_scope = scope or DEFAULT_ENTRA_SCOPE
-    token_url = f"https://login.microsoftonline.com/{authority_tenant}/oauth2/v2.0/token"
-    form_data = urllib.parse.urlencode(
-        {
-            "client_id": cid,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "scope": target_scope,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        token_url,
-        data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    data["expires_at"] = time.time() + float(data.get("expires_in", 3600))
-    _save_local_entra_cache(data)
-    return data
-
-
-def _entra_browser_pkce_login(
-    tenant_id: Optional[str] = None,
-    client_id: Optional[str] = None,
-    scope: Optional[str] = None,
-    select_account: bool = False,
-) -> dict:
-    authority_tenant = tenant_id or "organizations"
-    cid = client_id or DEFAULT_ENTRA_PUBLIC_CLIENT_ID
-    target_scope = scope or DEFAULT_ENTRA_SCOPE
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("localhost", 0))
-        port = s.getsockname()[1]
-    redirect_uri = f"http://localhost:{port}"
-
-    code_verifier = secrets.token_urlsafe(64)
-    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
-    code_challenge_str = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    state = secrets.token_urlsafe(16)
-
-    auth_result: Dict[str, Optional[str]] = {"code": None, "error": None}
-
-    class _CallbackHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-        def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            qs = urllib.parse.parse_qs(parsed.query)
-            if qs.get("state", [None])[0] != state:
-                auth_result["error"] = "State mismatch in OAuth callback."
-            elif "error" in qs:
-                auth_result["error"] = qs.get("error_description", qs["error"])[0]
-            elif "code" in qs:
-                auth_result["code"] = qs["code"][0]
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            msg = "Microsoft Entra ID authentication complete. You may close this browser tab."
-            if auth_result["error"]:
-                msg = f"Authentication error: {auth_result['error']}"
-            self.wfile.write(
-                f"<html><body style='font-family:sans-serif;padding:2rem;'><h3>{msg}</h3></body></html>".encode("utf-8")
-            )
-
-    params = {
-        "client_id": cid,
-        "response_type": "code",
-        "redirect_uri": redirect_uri,
-        "response_mode": "query",
-        "scope": target_scope,
-        "state": state,
-        "code_challenge": code_challenge_str,
-        "code_challenge_method": "S256",
-    }
-    if select_account:
-        params["prompt"] = "select_account"
-
-    auth_url = f"https://login.microsoftonline.com/{authority_tenant}/oauth2/v2.0/authorize?{urllib.parse.urlencode(params)}"
-    server = HTTPServer(("localhost", port), _CallbackHandler)
-    server.timeout = 180
-
-    print("   Opening browser for Microsoft Entra ID sign-in...", file=sys.stderr)
-    webbrowser.open(auth_url)
-    server.handle_request()
-    server.server_close()
-
-    if auth_result["error"]:
-        raise RuntimeError(f"Microsoft Entra login failed: {auth_result['error']}")
-    if not auth_result["code"]:
-        raise RuntimeError("Microsoft Entra login timed out or was cancelled.")
-
-    token_url = f"https://login.microsoftonline.com/{authority_tenant}/oauth2/v2.0/token"
-    form_data = urllib.parse.urlencode(
-        {
-            "client_id": cid,
-            "grant_type": "authorization_code",
-            "code": auth_result["code"],
-            "redirect_uri": redirect_uri,
-            "code_verifier": code_verifier,
-            "scope": target_scope,
-        }
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        token_url,
-        data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        token_data = json.loads(resp.read().decode("utf-8"))
-
-    token_data["expires_at"] = time.time() + float(token_data.get("expires_in", 3600))
-    _save_local_entra_cache(token_data)
-    return token_data
-
-
-def get_entra_bearer_token(
-    tenant_id: Optional[str] = None,
-    scope: Optional[str] = None,
-    interactive_fallback: bool = True,
-    select_account: bool = False,
-) -> Optional[str]:
-    _load_dotenv()
-    tenant_id = tenant_id or _first_env("ENTRA_TENANT_ID", "AZURE_TENANT_ID") or None
-    client_id = _first_env("ENTRA_CLIENT_ID", "AZURE_CLIENT_ID") or None
-
-    if select_account:
-        _ENTRA_TOKEN_CACHE["token"] = None
-        token_data = _entra_browser_pkce_login(
-            tenant_id=tenant_id, client_id=client_id, scope=scope, select_account=True
-        )
-        tok = token_data["access_token"]
-        _ENTRA_TOKEN_CACHE["token"] = tok
-        _ENTRA_TOKEN_CACHE["expires_at"] = float(token_data.get("expires_at", time.time() + 3600))
-        return tok
-
-    explicit_tok = os.environ.get("ENTRA_BEARER_TOKEN", "").strip()
-    if explicit_tok:
-        return explicit_tok
-
-    now = time.time()
-    if _ENTRA_TOKEN_CACHE["token"] and now < float(_ENTRA_TOKEN_CACHE["expires_at"]) - 60:
-        return _ENTRA_TOKEN_CACHE["token"]
-
-    disk_cache = _load_local_entra_cache()
-    if isinstance(disk_cache, dict):
-        cached_tok = disk_cache.get("access_token")
-        exp_at = float(disk_cache.get("expires_at") or 0)
-        if cached_tok and now < exp_at - 60:
-            claims = _inspect_jwt_claims(cached_tok)
-            if not tenant_id or (claims.get("tid", "").lower() == tenant_id.lower()):
-                _ENTRA_TOKEN_CACHE["token"] = cached_tok
-                _ENTRA_TOKEN_CACHE["expires_at"] = exp_at
-                return cached_tok
-        refresh_tok = disk_cache.get("refresh_token")
-        if refresh_tok:
-            try:
-                refreshed = _refresh_entra_token(
-                    refresh_tok, tenant_id=tenant_id, client_id=client_id, scope=scope
-                )
-                tok = refreshed["access_token"]
-                _ENTRA_TOKEN_CACHE["token"] = tok
-                _ENTRA_TOKEN_CACHE["expires_at"] = float(refreshed.get("expires_at", now + 3600))
-                return tok
-            except Exception:
-                pass
-
-    az_bin = shutil.which("az") or shutil.which("az.cmd")
-    if az_bin:
-        resource = f"api://{client_id}" if client_id else "https://graph.microsoft.com"
-        cmd = [az_bin, "account", "get-access-token", "--resource", resource, "--output", "json"]
-        if tenant_id:
-            cmd.extend(["--tenant", tenant_id])
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
-            if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout)
-                token = data.get("accessToken")
-                if token:
-                    _ENTRA_TOKEN_CACHE["token"] = token
-                    _ENTRA_TOKEN_CACHE["expires_at"] = now + 1800
-                    return token
-        except Exception:
-            pass
-
-    if interactive_fallback:
-        token_data = _entra_browser_pkce_login(
-            tenant_id=tenant_id, client_id=client_id, scope=scope, select_account=False
-        )
-        tok = token_data["access_token"]
-        _ENTRA_TOKEN_CACHE["token"] = tok
-        _ENTRA_TOKEN_CACHE["expires_at"] = float(token_data.get("expires_at", now + 3600))
-        return tok
-
-    return None
-
-
 def _derive_api_base_url(service_url: Optional[str] = None) -> str:
     _load_dotenv()
     raw = service_url or _first_env("REVILAY_BASE_URL", "AZURE_FUNCTION_URL") or DEFAULT_REVILAY_URL
     parsed = urllib.parse.urlparse(raw)
-    base_path = re.sub(r"/api/(run|webhooks|webhook|whoami|health|status.*|tasks.*)/?$", "/api", parsed.path)
+    base_path = re.sub(r"/api/(run|webhooks|webhook|whoami|health|status.*|tasks.*|auth.*)/?$", "/api", parsed.path)
     if not base_path.endswith("/api"):
         prefix = base_path.rstrip("/")
         base_path = f"{prefix}/api" if prefix else "/api"
     return f"{parsed.scheme}://{parsed.netloc}{base_path}"
 
 
-def _build_auth_headers(
-    endpoint_url: str,
-    api_key: Optional[str] = None,
-    bearer_token: Optional[str] = None,
-) -> Dict[str, str]:
+def _load_local_token_cache() -> Optional[dict]:
+    if not os.path.isfile(HOME_TOKEN_CACHE_PATH):
+        return None
+    try:
+        with open(HOME_TOKEN_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _save_local_token_cache(token_data: dict) -> None:
+    try:
+        with open(HOME_TOKEN_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(token_data, f, indent=2)
+        try:
+            os.chmod(HOME_TOKEN_CACHE_PATH, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _refresh_token_via_server(api_base: str, refresh_token: str) -> dict:
+    req = urllib.request.Request(
+        f"{api_base}/auth/refresh",
+        data=json.dumps({"refresh_token": refresh_token}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if "expires_at" not in data:
+        data["expires_at"] = time.time() + float(data.get("expires_in", 3600))
+    _save_local_token_cache(data)
+    return data
+
+
+def _autodesk_browser_login(api_base: str) -> dict:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cli_state = secrets.token_urlsafe(24)
+    result_holder: Dict[str, Any] = {"token_data": None, "error": None}
+
+    class _LoopbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _reply_html(self, status_code: int, message: str) -> None:
+            body = (
+                f"<html><body style='font-family:sans-serif;padding:2rem;'><h3>{message}</h3></body></html>"
+            ).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self._reply_html(404, "Not found.")
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
+            form = urllib.parse.parse_qs(raw)
+            if form.get("cli_state", [""])[0] != cli_state:
+                result_holder["error"] = "State mismatch in local OAuth callback."
+                self._reply_html(400, "Authentication error: state mismatch.")
+                return
+            access_token = form.get("access_token", [""])[0]
+            if not access_token:
+                result_holder["error"] = "Missing access_token in callback."
+                self._reply_html(400, "Authentication failed.")
+                return
+            expires_in = float(form.get("expires_in", ["3600"])[0] or 3600)
+            result_holder["token_data"] = {
+                "access_token": access_token,
+                "refresh_token": form.get("refresh_token", [""])[0],
+                "expires_in": expires_in,
+                "expires_at": time.time() + expires_in,
+            }
+            self._reply_html(200, "Signed in to revilay with Autodesk! You may close this browser tab.")
+
+    login_url = f"{api_base}/auth/login?{urllib.parse.urlencode({'port': port, 'cli_state': cli_state})}"
+    server = HTTPServer(("127.0.0.1", port), _LoopbackHandler)
+    server.timeout = 180
+
+    print("   Opening browser for Autodesk sign-in...", file=sys.stderr)
+    webbrowser.open(login_url)
+    try:
+        server.handle_request()
+    finally:
+        server.server_close()
+
+    if result_holder["error"]:
+        raise RuntimeError(f"Autodesk login failed: {result_holder['error']}")
+    if not result_holder["token_data"]:
+        raise RuntimeError("Autodesk login timed out or was cancelled.")
+
+    token_data = result_holder["token_data"]
+    _save_local_token_cache(token_data)
+    return token_data
+
+
+def get_autodesk_bearer_token(
+    interactive_fallback: bool = True,
+    force_login: bool = False,
+) -> Optional[str]:
+    _load_dotenv()
+    api_base = _derive_api_base_url()
+
+    if force_login:
+        token_data = _autodesk_browser_login(api_base)
+        tok = token_data["access_token"]
+        _APS_TOKEN_CACHE["token"] = tok
+        _APS_TOKEN_CACHE["expires_at"] = float(token_data.get("expires_at", time.time() + 3600))
+        return tok
+
+    explicit_tok = _first_env("REVILAY_BEARER_TOKEN", "APS_CALLER_TOKEN")
+    if explicit_tok:
+        return explicit_tok
+
+    now = time.time()
+    if _APS_TOKEN_CACHE["token"] and now < float(_APS_TOKEN_CACHE["expires_at"]) - 60:
+        return _APS_TOKEN_CACHE["token"]
+
+    disk_cache = _load_local_token_cache()
+    if isinstance(disk_cache, dict):
+        cached_tok = disk_cache.get("access_token")
+        exp_at = float(disk_cache.get("expires_at") or 0)
+        if cached_tok and now < exp_at - 60:
+            _APS_TOKEN_CACHE["token"] = cached_tok
+            _APS_TOKEN_CACHE["expires_at"] = exp_at
+            return cached_tok
+        refresh_tok = disk_cache.get("refresh_token")
+        if refresh_tok:
+            try:
+                refreshed = _refresh_token_via_server(api_base, str(refresh_tok))
+                tok = refreshed["access_token"]
+                _APS_TOKEN_CACHE["token"] = tok
+                _APS_TOKEN_CACHE["expires_at"] = float(refreshed.get("expires_at", now + 3600))
+                return tok
+            except Exception:
+                pass
+
+    if interactive_fallback:
+        token_data = _autodesk_browser_login(api_base)
+        tok = token_data["access_token"]
+        _APS_TOKEN_CACHE["token"] = tok
+        _APS_TOKEN_CACHE["expires_at"] = float(token_data.get("expires_at", now + 3600))
+        return tok
+
+    return None
+
+
+def _build_auth_headers(bearer_token: Optional[str] = None) -> Dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    parsed = urllib.parse.urlparse(endpoint_url or "")
-    is_localhost = parsed.hostname in ("localhost", "127.0.0.1")
-
-    key = (api_key or "").strip() or _first_env("REVILAY_API_KEY", "AZURE_FUNCTION_KEY")
-    tok = bearer_token
-    if not tok and not key and (
-        not is_localhost
-        or _first_env("ENTRA_TENANT_ID", "AZURE_TENANT_ID")
-        or os.environ.get("ALLOWED_USERS")
-    ):
-        tok = get_entra_bearer_token(interactive_fallback=True)
-
+    tok = bearer_token or get_autodesk_bearer_token(interactive_fallback=True)
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
-
-    if key and "code=" not in endpoint_url:
-        headers["x-api-key"] = key
-
     return headers
 
 
 def _resolve_script_string(script: str) -> str:
-    """Read local `.py` files into an inline string; pass inline code or GitHub/HTTP/OSS URLs as-is."""
     if not script or not isinstance(script, str):
-        raise ValueError("`script` must be a non-empty Python code string, local .py file path, or URL.")
+        raise ValueError("`script` must be a non-empty Python code string, local .py file path, or HTTPS GitHub URL.")
     stripped = script.strip()
     if "\n" not in stripped and "\r" not in stripped and not stripped.startswith(("http://", "https://", "urn:")):
         for candidate in (stripped, os.path.join(WORKSPACE_DIR, stripped), os.path.join(SCRIPT_DIR, stripped)):
@@ -412,9 +279,7 @@ def _call_remote_webhooks_api(
         if clean_params:
             url = f"{url}?{urllib.parse.urlencode(clean_params)}"
 
-    key = _first_env("REVILAY_API_KEY", "AZURE_FUNCTION_KEY")
-    headers = _build_auth_headers(url, api_key=key)
-
+    headers = _build_auth_headers()
     if isinstance(payload, dict) and isinstance(payload.get("script"), str):
         payload = dict(payload, script=_resolve_script_string(payload["script"]))
 
@@ -442,7 +307,6 @@ def _call_remote_webhooks_api(
 
 @contextlib.contextmanager
 def _capture_logs_to_stderr():
-    """Redirect `sys.stdout` to `sys.stderr` during tool calls to keep MCP JSON-RPC `stdio` clean."""
     buf = io.StringIO()
 
     class _TeeStderr(io.TextIOBase):
@@ -477,13 +341,12 @@ def run_revit_script(
     force_cache: bool = False,
     timeout_seconds: int = 900,
 ) -> Dict[str, Any]:
-    """Execute a Python script inside Autodesk Revit 2026 via `revilay`."""
+    """Execute a Python script inside Autodesk Revit 2026 via `revilay` (requires Project Admin on target ACC project)."""
     with _capture_logs_to_stderr() as log_buf:
         try:
             _load_dotenv()
             api_base = _derive_api_base_url()
             run_endpoint = f"{api_base}/run"
-            key = _first_env("REVILAY_API_KEY", "AZURE_FUNCTION_KEY")
             gh_token = _first_env("GITHUB_TOKEN", "GH_TOKEN")
 
             script_payload = _resolve_script_string(script)
@@ -503,7 +366,7 @@ def run_revit_script(
             if gh_token:
                 payload["github_token"] = gh_token
 
-            headers = _build_auth_headers(run_endpoint, api_key=key)
+            headers = _build_auth_headers()
             req = urllib.request.Request(
                 run_endpoint,
                 data=json.dumps(payload).encode("utf-8"),
@@ -538,7 +401,7 @@ def run_revit_script(
             while True:
                 time.sleep(5)
                 elapsed = int(time.time() - start_time)
-                poll_headers = _build_auth_headers(status_endpoint, api_key=key)
+                poll_headers = _build_auth_headers()
                 poll_req = urllib.request.Request(status_endpoint, headers=poll_headers, method="GET")
                 with urllib.request.urlopen(poll_req, timeout=60) as presp:
                     poll_resp = json.loads(presp.read().decode("utf-8", errors="replace"))
@@ -590,7 +453,7 @@ def run_revit_script(
 
 
 def list_webhooks(region: Optional[str] = None) -> Dict[str, Any]:
-    """List all active APS / ACC webhooks across US and EMEA regions."""
+    """List active APS / ACC webhooks on projects where you are a Project Administrator."""
     with _capture_logs_to_stderr():
         query = {"region": region} if region else None
         return _call_remote_webhooks_api(method="GET", query_params=query)
@@ -599,6 +462,7 @@ def list_webhooks(region: Optional[str] = None) -> Dict[str, Any]:
 def add_revit_sync_webhook(
     model_url: str,
     script: str,
+    pin_commit: bool = False,
     sync_with_central: bool = False,
     download_result: bool = False,
     extra_files: Optional[Union[List[str], Dict[str, str]]] = None,
@@ -611,6 +475,7 @@ def add_revit_sync_webhook(
             "type": "sync",
             "model_url": model_url,
             "script": script,
+            "pin_commit": bool(pin_commit),
             "sync_with_central": bool(sync_with_central),
             "download_result": bool(download_result),
             "extra_files": extra_files,
@@ -623,6 +488,7 @@ def add_revit_sync_webhook(
 def add_revit_publish_webhook(
     model_url: str,
     script: str,
+    pin_commit: bool = False,
     sync_with_central: bool = True,
     download_result: bool = False,
     extra_files: Optional[Union[List[str], Dict[str, str]]] = None,
@@ -635,6 +501,7 @@ def add_revit_publish_webhook(
             "type": "publish",
             "model_url": model_url,
             "script": script,
+            "pin_commit": bool(pin_commit),
             "sync_with_central": bool(sync_with_central),
             "download_result": bool(download_result),
             "extra_files": extra_files,
@@ -647,6 +514,7 @@ def add_revit_publish_webhook(
 def add_file_version_webhook(
     folder_or_file_url: str,
     script: str,
+    pin_commit: bool = False,
     file_extension: Optional[str] = None,
     specific_file_only: bool = False,
     model: Optional[str] = None,
@@ -662,6 +530,7 @@ def add_file_version_webhook(
             "type": "file_version",
             "folder_or_file_url": folder_or_file_url,
             "script": script,
+            "pin_commit": bool(pin_commit),
             "file_type": file_extension,
             "specific_file_only": bool(specific_file_only),
             "model": model,
@@ -686,7 +555,7 @@ def remove_all_webhooks(
     event: Optional[str] = None,
     region: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Bulk-remove active APS / ACC webhooks, optionally filtered by ACC model/folder URL, event, or region."""
+    """Bulk-remove active APS / ACC webhooks on projects where you are a Project Administrator."""
     with _capture_logs_to_stderr():
         payload = {
             "all": True,
@@ -697,19 +566,16 @@ def remove_all_webhooks(
         return _call_remote_webhooks_api(method="DELETE", payload=payload)
 
 
-def check_auth_status(pick_account: bool = False) -> Dict[str, Any]:
-    """Verify caller authentication & eligibility status against `GET /api/whoami` on `revilay`."""
+def check_auth_status(force_login: bool = False) -> Dict[str, Any]:
+    """Verify caller Autodesk authentication status against `GET /api/whoami` on `revilay`."""
     with _capture_logs_to_stderr():
         _load_dotenv()
         api_base = _derive_api_base_url()
         whoami_url = f"{api_base}/whoami"
-        key = _first_env("REVILAY_API_KEY", "AZURE_FUNCTION_KEY")
-        tok = get_entra_bearer_token(interactive_fallback=True, select_account=pick_account) if (pick_account or not key) else None
+        tok = get_autodesk_bearer_token(interactive_fallback=True, force_login=force_login)
         headers = {"Content-Type": "application/json"}
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
-        if key:
-            headers["x-api-key"] = key
 
         req = urllib.request.Request(whoami_url, headers=headers, method="GET")
         try:
@@ -727,61 +593,35 @@ def check_auth_status(pick_account: bool = False) -> Dict[str, Any]:
 # MCP Server Registration (FastMCP with Zero-Dependency Stdio Fallback)
 # ==============================================================================
 
+_PIN_COMMIT_PROP = {
+    "type": "boolean",
+    "description": (
+        "GitHub script update mode: False (default) automatically pulls the latest branch version on every trigger; "
+        "True resolves and locks the exact 40-char Git commit SHA at webhook creation time."
+    ),
+    "default": False,
+}
+
 _TOOLS_SPEC = [
     {
         "name": "run_revit_script",
         "fn": run_revit_script,
         "description": (
-            "Execute a Python script (raw inline Python code written on the fly, a local .py file path, "
-            "or a GitHub URL) inside Autodesk Revit 2026 via revilay + APS Design Automation against an "
-            "ACC / BIM 360 Cloud Model URL."
+            "Execute a Python script (inline Python code, local .py path, or HTTPS GitHub URL) inside "
+            "Autodesk Revit 2026 via revilay against an ACC Cloud Model URL (requires Project Admin on that project)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "script": {
-                    "type": "string",
-                    "description": (
-                        "Raw inline Python code string (using `doc`, `app`, `files`), "
-                        "a local `.py` file path, or a GitHub URL."
-                    ),
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Target Revit model: full ACC Cloud Model browser URL or OSS URN.",
-                },
-                "extra_files": {
-                    "description": "Optional list of URLs or dict {filename: url} exposed via the `files` dict in Python.",
-                },
-                "dependencies": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional pip packages (e.g. ['pandas', 'openpyxl']) for Python 3.12 win_amd64.",
-                },
-                "sync_with_central": {
-                    "type": "boolean",
-                    "description": "If True and `model` is a Cloud Model URL, syncs changes directly back to Central in ACC.",
-                    "default": False,
-                },
-                "download_result": {
-                    "type": "boolean",
-                    "description": "If True, saves `result.rvt` and returns `resultDownloadUrl` / saves to `output_path`.",
-                    "default": True,
-                },
-                "output_path": {
-                    "type": "string",
-                    "description": "Optional local file path to save the resulting `.rvt` model.",
-                },
-                "cli_args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional CLI arguments (`sys.argv[1:]`) forwarded into GitHub/package scripts.",
-                },
-                "force_cache": {
-                    "type": "boolean",
-                    "description": "If True, forces rebuilding/re-uploading cached scripts and dependency wheels.",
-                    "default": False,
-                },
+                "script": {"type": "string", "description": "Inline Python code, local `.py` path, or HTTPS GitHub URL."},
+                "model": {"type": "string", "description": "Target Revit model: full ACC Cloud Model browser URL."},
+                "extra_files": {"description": "Optional list of HTTPS URLs or dict {filename: url}."},
+                "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Optional pip packages."},
+                "sync_with_central": {"type": "boolean", "default": False},
+                "download_result": {"type": "boolean", "default": True},
+                "output_path": {"type": "string"},
+                "cli_args": {"type": "array", "items": {"type": "string"}},
+                "force_cache": {"type": "boolean", "default": False},
             },
             "required": ["script", "model"],
         },
@@ -789,14 +629,11 @@ _TOOLS_SPEC = [
     {
         "name": "list_webhooks",
         "fn": list_webhooks,
-        "description": "List all active APS / ACC webhooks across US and EMEA regions.",
+        "description": "List active APS / ACC webhooks across US and EMEA on projects where you are a Project Administrator.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "region": {
-                    "type": "string",
-                    "description": "Optional region filter ('US' or 'EMEA'). Omit to query both.",
-                },
+                "region": {"type": "string", "description": "Optional region filter ('US' or 'EMEA')."},
             },
         },
     },
@@ -804,43 +641,20 @@ _TOOLS_SPEC = [
         "name": "add_revit_sync_webhook",
         "fn": add_revit_sync_webhook,
         "description": (
-            "Register or update a webhook (`adsk.c4r` / `model.sync`) that triggers when a specific "
-            "Revit Cloud Model is synchronized with Central in ACC."
+            "Register or update a webhook (`adsk.c4r` / `model.sync`) on Revit Cloud Model sync "
+            "(requires Project Admin on that ACC project)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model_url": {
-                    "type": "string",
-                    "description": "Full ACC / Autodesk Docs browser URL of the Revit Cloud Model.",
-                },
-                "script": {
-                    "type": "string",
-                    "description": "Raw inline Python code written on the fly, local `.py` path, or GitHub URL.",
-                },
-                "sync_with_central": {
-                    "type": "boolean",
-                    "description": "Whether the triggered Design Automation job should sync changes back to Central.",
-                    "default": False,
-                },
-                "download_result": {
-                    "type": "boolean",
-                    "description": "Whether the triggered job should save `result.rvt`.",
-                    "default": False,
-                },
-                "extra_files": {
-                    "description": "Optional extra input files for the triggered job.",
-                },
-                "dependencies": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional pip packages for the triggered job.",
-                },
-                "only_on_complete": {
-                    "type": "boolean",
-                    "description": "Trigger only when `@.state == 'SYNC_COMPLETE'` (default True).",
-                    "default": True,
-                },
+                "model_url": {"type": "string", "description": "Full ACC browser URL of the Revit Cloud Model."},
+                "script": {"type": "string", "description": "Inline Python code, local `.py` path, or HTTPS GitHub URL."},
+                "pin_commit": _PIN_COMMIT_PROP,
+                "sync_with_central": {"type": "boolean", "default": False},
+                "download_result": {"type": "boolean", "default": False},
+                "extra_files": {"description": "Optional extra input files."},
+                "dependencies": {"type": "array", "items": {"type": "string"}},
+                "only_on_complete": {"type": "boolean", "default": True},
             },
             "required": ["model_url", "script"],
         },
@@ -849,43 +663,20 @@ _TOOLS_SPEC = [
         "name": "add_revit_publish_webhook",
         "fn": add_revit_publish_webhook,
         "description": (
-            "Register or update a webhook (`adsk.c4r` / `model.publish`) that triggers when a specific "
-            "Revit Cloud Model is published in ACC."
+            "Register or update a webhook (`adsk.c4r` / `model.publish`) on Revit Cloud Model publish "
+            "(requires Project Admin on that ACC project)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model_url": {
-                    "type": "string",
-                    "description": "Full ACC / Autodesk Docs browser URL of the Revit Cloud Model.",
-                },
-                "script": {
-                    "type": "string",
-                    "description": "Raw inline Python code written on the fly, local `.py` path, or GitHub URL.",
-                },
-                "sync_with_central": {
-                    "type": "boolean",
-                    "description": "Whether the triggered Design Automation job should sync changes back to Central.",
-                    "default": True,
-                },
-                "download_result": {
-                    "type": "boolean",
-                    "description": "Whether the triggered job should save `result.rvt`.",
-                    "default": False,
-                },
-                "extra_files": {
-                    "description": "Optional extra input files for the triggered job.",
-                },
-                "dependencies": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional pip packages for the triggered job.",
-                },
-                "only_on_complete": {
-                    "type": "boolean",
-                    "description": "Trigger only when `@.state == 'PUBLISH_COMPLETE'` (default True).",
-                    "default": True,
-                },
+                "model_url": {"type": "string", "description": "Full ACC browser URL of the Revit Cloud Model."},
+                "script": {"type": "string", "description": "Inline Python code, local `.py` path, or HTTPS GitHub URL."},
+                "pin_commit": _PIN_COMMIT_PROP,
+                "sync_with_central": {"type": "boolean", "default": True},
+                "download_result": {"type": "boolean", "default": False},
+                "extra_files": {"description": "Optional extra input files."},
+                "dependencies": {"type": "array", "items": {"type": "string"}},
+                "only_on_complete": {"type": "boolean", "default": True},
             },
             "required": ["model_url", "script"],
         },
@@ -894,58 +685,23 @@ _TOOLS_SPEC = [
         "name": "add_file_version_webhook",
         "fn": add_file_version_webhook,
         "description": (
-            "Register or update a webhook (`data` / `dm.version.added`) that triggers when a file "
-            "(matching an optional extension like '.ifc', '.xlsx', '.rvt' or a specific file) is "
-            "uploaded or versioned in an ACC folder."
+            "Register or update a webhook (`data` / `dm.version.added`) on ACC folder file upload/version "
+            "(requires Project Admin on that ACC project)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "folder_or_file_url": {
-                    "type": "string",
-                    "description": "Full ACC browser URL of the folder or file.",
-                },
-                "script": {
-                    "type": "string",
-                    "description": "Raw inline Python code written on the fly, local `.py` path, or GitHub URL.",
-                },
-                "file_extension": {
-                    "type": "string",
-                    "description": "Optional file extension filter (e.g. '.ifc', '.xlsx', '.rvt').",
-                },
-                "specific_file_only": {
-                    "type": "boolean",
-                    "description": "If True, triggers only for the specific file in `folder_or_file_url`.",
-                    "default": False,
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional target Revit Cloud Model URL when the triggered file is an extra input.",
-                },
-                "use_triggered_file_as": {
-                    "type": "string",
-                    "enum": ["extra_file", "model", "ignore"],
-                    "description": "Use the triggered file as 'extra_file' (in `files` dict), 'model' (as input.rvt), or 'ignore'.",
-                    "default": "extra_file",
-                },
-                "sync_with_central": {
-                    "type": "boolean",
-                    "description": "Whether to sync modifications back to Central.",
-                    "default": False,
-                },
-                "download_result": {
-                    "type": "boolean",
-                    "description": "Whether to save `result.rvt`.",
-                    "default": False,
-                },
-                "extra_files": {
-                    "description": "Optional additional input files.",
-                },
-                "dependencies": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional pip packages.",
-                },
+                "folder_or_file_url": {"type": "string", "description": "Full ACC browser URL of the folder or file."},
+                "script": {"type": "string", "description": "Inline Python code, local `.py` path, or HTTPS GitHub URL."},
+                "pin_commit": _PIN_COMMIT_PROP,
+                "file_extension": {"type": "string", "description": "Optional extension filter (e.g. '.ifc', '.xlsx')."},
+                "specific_file_only": {"type": "boolean", "default": False},
+                "model": {"type": "string", "description": "Optional target Revit Cloud Model URL."},
+                "use_triggered_file_as": {"type": "string", "enum": ["extra_file", "model", "ignore"], "default": "extra_file"},
+                "sync_with_central": {"type": "boolean", "default": False},
+                "download_result": {"type": "boolean", "default": False},
+                "extra_files": {"description": "Optional additional input files."},
+                "dependencies": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["folder_or_file_url", "script"],
         },
@@ -953,18 +709,12 @@ _TOOLS_SPEC = [
     {
         "name": "remove_webhook",
         "fn": remove_webhook,
-        "description": "Delete a specific APS / ACC webhook by its `hook_id` UUID.",
+        "description": "Delete a specific APS / ACC webhook by `hook_id` UUID (requires Project Admin on its project).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "hook_id": {
-                    "type": "string",
-                    "description": "The `hookId` UUID of the webhook to delete.",
-                },
-                "region": {
-                    "type": "string",
-                    "description": "Optional region hint ('US' or 'EMEA').",
-                },
+                "hook_id": {"type": "string"},
+                "region": {"type": "string"},
             },
             "required": ["hook_id"],
         },
@@ -972,39 +722,26 @@ _TOOLS_SPEC = [
     {
         "name": "remove_all_webhooks",
         "fn": remove_all_webhooks,
-        "description": "Bulk-remove active APS / ACC webhooks, optionally filtered by folder/model URL, event, or region.",
+        "description": "Bulk-remove active APS / ACC webhooks on projects where you are a Project Administrator.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "folder_or_file_url": {
-                    "type": "string",
-                    "description": "Optional ACC model or folder browser URL to remove webhooks only from that folder.",
-                },
-                "event": {
-                    "type": "string",
-                    "description": "Optional event filter ('model.sync', 'model.publish', 'dm.version.added').",
-                },
-                "region": {
-                    "type": "string",
-                    "description": "Optional region filter ('US' or 'EMEA').",
-                },
+                "folder_or_file_url": {"type": "string"},
+                "event": {"type": "string"},
+                "region": {"type": "string"},
             },
         },
     },
     {
         "name": "check_auth_status",
         "fn": check_auth_status,
-        "description": "Check the current user's authentication and eligibility status against `/api/whoami`.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-        },
+        "description": "Check the current user's Autodesk authentication status against `/api/whoami`.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
 
 def handle_stdio_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Process a single MCP JSON-RPC message dict and return the response dict (or None for notifications)."""
     tool_map = {t["name"]: t["fn"] for t in _TOOLS_SPEC}
     msg_id = msg.get("id")
     method = msg.get("method", "")
@@ -1067,11 +804,7 @@ def handle_stdio_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]
                         {
                             "type": "text",
                             "text": json.dumps(
-                                {
-                                    "status": "error",
-                                    "error_type": type(exc).__name__,
-                                    "error": str(exc),
-                                },
+                                {"status": "error", "error_type": type(exc).__name__, "error": str(exc)},
                                 indent=2,
                             ),
                         }
@@ -1103,9 +836,9 @@ def _run_fallback_stdio_mcp_server() -> None:
 
 def main(argv: Optional[List[str]] = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0].lower() in ("--whoami", "whoami", "--login"):
-        pick = "--pick-account" in raw_argv or "--login" in raw_argv
-        print(json.dumps(check_auth_status(pick_account=pick), indent=2))
+    if raw_argv and raw_argv[0].lower() in ("--whoami", "whoami", "--login", "login"):
+        force_login = "--login" in raw_argv or raw_argv[0].lower() == "login"
+        print(json.dumps(check_auth_status(force_login=force_login), indent=2))
         return
 
     if "--stdio-fallback" in raw_argv:

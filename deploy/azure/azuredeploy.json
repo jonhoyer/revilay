@@ -42,71 +42,25 @@
         "description": "Alphanumeric HMAC secret for APS Webhooks (auto-generated if left empty)."
       }
     },
-    "entraTenantId": {
+    "apsHubId": {
       "type": "string",
       "defaultValue": "",
       "metadata": {
-        "description": "Optional Microsoft Entra ID Tenant ID for Door 1 Bearer JWT verification."
-      }
-    },
-    "allowedEmailDomain": {
-      "type": "string",
-      "defaultValue": "",
-      "metadata": {
-        "description": "Optional email domain restriction for Door 1 callers (e.g. yourcompany.com)."
+        "description": "Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub."
       }
     },
     "revilayApiKey": {
       "type": "securestring",
       "defaultValue": "",
       "metadata": {
-        "description": "Optional static API key for Door 1 CLI/CI callers (`x-api-key` header)."
+        "description": "Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header)."
       }
     }
   },
   "variables": {
     "effectiveWebhookSecret": "[if(not(empty(parameters('apsWebhookSecret'))), parameters('apsWebhookSecret'), format('{0}{1}', uniqueString(resourceGroup().id, parameters('appName'), 'wh1'), uniqueString(subscription().id, parameters('appName'), 'wh2')))]",
-    "envName": "[format('{0}-env', parameters('appName'))]",
-    "baseEnv": [
-      {
-        "name": "PORT",
-        "value": "8080"
-      },
-      {
-        "name": "APS_CLIENT_ID",
-        "value": "[parameters('apsClientId')]"
-      },
-      {
-        "name": "APS_CLIENT_SECRET",
-        "secretRef": "aps-client-secret"
-      },
-      {
-        "name": "APS_WEBHOOK_SECRET",
-        "secretRef": "aps-webhook-secret"
-      },
-      {
-        "name": "REQUIRE_WEBHOOK_SIGNATURE",
-        "value": "true"
-      },
-      {
-        "name": "REVILAY_AUTO_BOOTSTRAP",
-        "value": "true"
-      },
-      {
-        "name": "ENTRA_TENANT_ID",
-        "value": "[parameters('entraTenantId')]"
-      },
-      {
-        "name": "ALLOWED_EMAIL_DOMAIN",
-        "value": "[parameters('allowedEmailDomain')]"
-      }
-    ],
-    "apiKeyEnv": [
-      {
-        "name": "REVILAY_API_KEY",
-        "secretRef": "revilay-api-key"
-      }
-    ]
+    "effectiveApiKey": "[if(not(empty(parameters('revilayApiKey'))), parameters('revilayApiKey'), format('{0}{1}', uniqueString(resourceGroup().id, parameters('appName'), 'ak1'), uniqueString(subscription().id, parameters('appName'), 'ak2')))]",
+    "envName": "[format('{0}-env', parameters('appName'))]"
   },
   "resources": [
     {
@@ -145,7 +99,7 @@
             },
             {
               "name": "revilay-api-key",
-              "value": "[if(not(empty(parameters('revilayApiKey'))), parameters('revilayApiKey'), 'unused')]"
+              "value": "[variables('effectiveApiKey')]"
             }
           ]
         },
@@ -158,7 +112,40 @@
                 "cpu": 0.5,
                 "memory": "1Gi"
               },
-              "env": "[if(not(empty(parameters('revilayApiKey'))), concat(variables('baseEnv'), variables('apiKeyEnv')), variables('baseEnv'))]",
+              "env": [
+                {
+                  "name": "PORT",
+                  "value": "8080"
+                },
+                {
+                  "name": "APS_CLIENT_ID",
+                  "value": "[parameters('apsClientId')]"
+                },
+                {
+                  "name": "APS_CLIENT_SECRET",
+                  "secretRef": "aps-client-secret"
+                },
+                {
+                  "name": "APS_WEBHOOK_SECRET",
+                  "secretRef": "aps-webhook-secret"
+                },
+                {
+                  "name": "REVILAY_API_KEY",
+                  "secretRef": "revilay-api-key"
+                },
+                {
+                  "name": "REQUIRE_WEBHOOK_SIGNATURE",
+                  "value": "true"
+                },
+                {
+                  "name": "REVILAY_AUTO_BOOTSTRAP",
+                  "value": "true"
+                },
+                {
+                  "name": "APS_HUB_ID",
+                  "value": "[parameters('apsHubId')]"
+                }
+              ],
               "probes": [
                 {
                   "type": "Liveness",
@@ -188,6 +175,10 @@
     "revilayWebhookUrl": {
       "type": "string",
       "value": "[format('https://{0}/api/webhook', reference(resourceId('Microsoft.App/containerApps', parameters('appName')), '2024-03-01').configuration.ingress.fqdn)]"
+    },
+    "apsOAuthCallbackUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/api/auth/callback', reference(resourceId('Microsoft.App/containerApps', parameters('appName')), '2024-03-01').configuration.ingress.fqdn)]"
     }
   }
 }

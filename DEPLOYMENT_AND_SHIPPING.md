@@ -46,13 +46,17 @@ deploy/
 │   └── azuredeploy.json        # Compiled ARM template powering the "Deploy to Azure" README button
 ├── gcp/
 │   └── service.yaml            # Cloud Run Knative service manifest ("Run on Google Cloud" button)
-└── aws/
-    └── template.yaml           # AWS SAM template (ECR mirror + Lambda Function URL)
+├── aws/
+│   └── template.yaml           # AWS SAM template (ECR mirror + Lambda Function URL)
+└── self-hosted/
+    ├── docker-compose.yml      # Production stack: read-only revilay + Caddy 2 reverse proxy
+    ├── Caddyfile               # Automatic Let's Encrypt TLS + HSTS + 1 MB body cap
+    └── .env.example            # Self-hosted domain & APS template
 ```
 
 ### Per-Cloud Experience
 - **Microsoft Azure ("Deploy to Azure" README Button):**
-  Opens a guided form directly in the Azure Portal prompting for `APS_CLIENT_ID`, `APS_CLIENT_SECRET`, and optional `ENTRA_TENANT_ID` / `ALLOWED_EMAIL_DOMAIN`. The template auto-generates a compliant alphanumeric `APS_WEBHOOK_SECRET`, deploys a scale-to-zero Consumption **Azure Container App** from `ghcr.io`, and outputs the live `REVILAY_BASE_URL`. Zero CLI required.
+  Opens a guided form directly in the Azure Portal prompting for `APS_CLIENT_ID` and `APS_CLIENT_SECRET` (plus optional `APS_HUB_ID`). The template auto-generates a compliant alphanumeric `APS_WEBHOOK_SECRET`, deploys a scale-to-zero Consumption **Azure Container App** from `ghcr.io`, and outputs the live `REVILAY_BASE_URL`. Zero CLI required.
 - **Google Cloud ("Run on Google Cloud" Button + 1-Liner):**
   Either click the Cloud Shell button or run a single `gcloud run deploy revilay --image ghcr.io/<owner>/revilay:latest --allow-unauthenticated ...` command.
 - **AWS Lambda (`sam deploy --guided`):**
@@ -74,7 +78,7 @@ Publish `revilay` to PyPI with an interactive setup helper (`uvx revilay init`):
 ### Persona B: Colleagues & AI Agents (`uvx revilay-mcp` / Plugin)
 - Teammates never touch `APS_CLIENT_ID`, `APS_CLIENT_SECRET`, Docker, or cloud consoles.
 - They install the lightweight MCP server / CLI (`uvx --from revilay revilay-mcp` or an agent plugin) configured with just `REVILAY_BASE_URL=https://revilay.<company>...`.
-- Authentication happens seamlessly via Microsoft Entra ID browser SSO (`Authorization: Bearer <token>`) or a shared `REVILAY_API_KEY`.
+- Authentication & authorization happen natively via **Autodesk 3-Legged OAuth SSO** (`/api/auth/login` → `Authorization: Bearer <token>`), automatically verifying that the caller is an active **ACC Project Administrator** on the target project.
 
 ---
 

@@ -16,8 +16,8 @@ keywords = ["autodesk", "aps", "acc", "revit", "design-automation", "webhooks", 
 dependencies = [
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
-    "revit-wire @ git+https://github.com/fireschnupfen/revire.git#subdirectory=packages/revit-wire",
-    "revit-da-runner @ git+https://github.com/fireschnupfen/revire.git#subdirectory=packages/revit-da-runner",
+    "revit-wire @ git+https://github.com/fireschnupfen/revire.git@53679b7e47813a1cab9c507c193fa595b4811676#subdirectory=packages/revit-wire",
+    "revit-da-runner @ git+https://github.com/fireschnupfen/revire.git@53679b7e47813a1cab9c507c193fa595b4811676#subdirectory=packages/revit-da-runner",
 ]
 
 [project.optional-dependencies]

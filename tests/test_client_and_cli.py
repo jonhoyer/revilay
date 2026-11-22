@@ -8,7 +8,7 @@ import pytest
 from revilay import cli, client, mcp_server
 
 
-def test_revilay_init_wizard_non_interactive_writes_valid_env(tmp_path: Path):
+def test_revilay_init_wizard_non_interactive_writes_autodesk_native_env(tmp_path: Path):
     env_file = tmp_path / ".env"
     rc = cli.run_init_wizard(
         [
@@ -18,11 +18,8 @@ def test_revilay_init_wizard_non_interactive_writes_valid_env(tmp_path: Path):
             "aps-cid-123",
             "--client-secret",
             "aps-csecret-456",
-            "--entra-tenant-id",
-            "11111111-1111-1111-1111-111111111111",
-            "--allowed-domain",
-            "example.com",
-            "--generate-api-key",
+            "--aps-hub-id",
+            "b.99999999-8888-7777-6666-555555555555",
             "--env-file",
             str(env_file),
         ]
@@ -33,17 +30,17 @@ def test_revilay_init_wizard_non_interactive_writes_valid_env(tmp_path: Path):
 
     assert kv["APS_CLIENT_ID"] == "aps-cid-123"
     assert kv["APS_CLIENT_SECRET"] == "aps-csecret-456"
+    assert kv["APS_HUB_ID"] == "99999999-8888-7777-6666-555555555555"
     assert kv["APS_WEBHOOK_SECRET"].isalnum()
     assert len(kv["APS_WEBHOOK_SECRET"]) == 40
     assert kv["REVILAY_API_KEY"].isalnum()
     assert kv["REQUIRE_WEBHOOK_SIGNATURE"] == "true"
-    assert kv["ENTRA_TENANT_ID"] == "11111111-1111-1111-1111-111111111111"
-    assert kv["ALLOWED_EMAIL_DOMAIN"] == "example.com"
+    assert "ENTRA_TENANT_ID" not in kv
 
 
 def test_client_derive_api_base_url_and_legacy_fallback(monkeypatch: pytest.MonkeyPatch):
     assert client.derive_api_base_url("https://revilay-abc.a.run.app") == "https://revilay-abc.a.run.app/api"
-    assert client.derive_api_base_url("https://revilay-abc.a.run.app/api/run") == "https://revilay-abc.a.run.app/api"
+    assert client.derive_api_base_url("https://revilay-abc.a.run.app/api/auth/login") == "https://revilay-abc.a.run.app/api"
 
     monkeypatch.setenv("AZURE_FUNCTION_URL", "https://legacy-func.azurewebsites.net/api/run")
     assert client.derive_api_base_url() == "https://legacy-func.azurewebsites.net/api"
@@ -52,7 +49,7 @@ def test_client_derive_api_base_url_and_legacy_fallback(monkeypatch: pytest.Monk
     assert client.derive_api_base_url() == "https://modern.azurecontainerapps.io/api"
 
 
-def test_mcp_server_stdio_jsonrpc_protocol(monkeypatch: pytest.MonkeyPatch):
+def test_mcp_server_stdio_jsonrpc_and_pin_commit_schema(monkeypatch: pytest.MonkeyPatch):
     init_resp = mcp_server.handle_stdio_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
     )
@@ -61,27 +58,34 @@ def test_mcp_server_stdio_jsonrpc_protocol(monkeypatch: pytest.MonkeyPatch):
 
     list_resp = mcp_server.handle_stdio_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert list_resp is not None
-    tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-    assert {
-        "run_revit_script",
-        "list_webhooks",
-        "add_revit_sync_webhook",
-        "add_revit_publish_webhook",
-        "add_file_version_webhook",
-        "remove_webhook",
-        "remove_all_webhooks",
-        "check_auth_status",
-    }.issubset(tool_names)
+    tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
+    assert "pin_commit" in tools_by_name["add_revit_sync_webhook"]["inputSchema"]["properties"]
+    assert "pin_commit" in tools_by_name["add_revit_publish_webhook"]["inputSchema"]["properties"]
+    assert "pin_commit" in tools_by_name["add_file_version_webhook"]["inputSchema"]["properties"]
 
-    monkeypatch.setattr(
-        mcp_server,
-        "_call_remote_webhooks_api",
-        lambda **_kw: {"status": "ok", "count": 2, "webhooks": [{"hookId": "h1"}, {"hookId": "h2"}]},
-    )
+    captured_payload = {}
+
+    def fake_remote_wh(method="GET", payload=None, **_kw):
+        if payload:
+            captured_payload.update(payload)
+        return {"status": "ok", "scriptUpdateMode": "pinned_commit", "webhook": {"hookId": "h1"}}
+
+    monkeypatch.setattr(mcp_server, "_call_remote_webhooks_api", fake_remote_wh)
     call_resp = mcp_server.handle_stdio_jsonrpc_message(
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_webhooks", "arguments": {}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "add_revit_sync_webhook",
+                "arguments": {
+                    "model_url": "https://acc.autodesk.eu/docs/files/projects/11111111-1111-1111-1111-111111111111",
+                    "script": "https://github.com/owner/repo",
+                    "pin_commit": True,
+                },
+            },
+        }
     )
     assert call_resp is not None
     assert call_resp["result"]["isError"] is False
-    parsed_content = json.loads(call_resp["result"]["content"][0]["text"])
-    assert parsed_content["count"] == 2
+    assert captured_payload["pin_commit"] is True

@@ -6,10 +6,12 @@ FROM python:3.12-slim
 # - On Google Cloud Run & Azure Container Apps: completely inert (~10 MB); platform routes HTTP directly to uvicorn.
 COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
 
-# Install git & CA certificates for PEP 508 Git dependencies and runtime GitHub script cloning in revit-wire
+# Install git & CA certificates for pinned PEP 508 Git dependencies and runtime GitHub script resolution in revit-wire
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 revilay \
+    && useradd -u 10001 -g 10001 -d /tmp -s /usr/sbin/nologin revilay
 
 WORKDIR /app
 
@@ -23,14 +25,16 @@ ENV PYTHONUNBUFFERED=1 \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache
 
-# Copy package metadata & source
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-# Copy optional baked-in OmniScript.bundle.zip (populated automatically by .github/workflows/release.yml)
 COPY data/ ./data/
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir .
+    && pip install --no-cache-dir . \
+    && chown -R 10001:10001 /app
+
+# Run as unprivileged non-root user (compatible with Cloud Run, Azure Container Apps & AWS Lambda)
+USER 10001:10001
 
 EXPOSE 8080
 

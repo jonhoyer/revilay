@@ -16,19 +16,15 @@ Parameters:
     NoEcho: true
     AllowedPattern: "^[A-Za-z0-9]+$"
     Description: Strictly alphanumeric HMAC secret for APS Webhooks (`[A-Za-z0-9]+`).
-  EntraTenantId:
+  ApsHubId:
     Type: String
     Default: ""
-    Description: Optional Microsoft Entra ID Tenant ID for Door 1 Bearer JWT verification.
-  AllowedEmailDomain:
-    Type: String
-    Default: ""
-    Description: Optional email domain restriction for Door 1 callers (e.g. yourcompany.com).
+    Description: Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub.
   RevilayApiKey:
     Type: String
     NoEcho: true
     Default: ""
-    Description: Optional static API key for Door 1 CLI/CI callers (`x-api-key` header).
+    Description: Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header).
 
 Resources:
   RevilayFunction:
@@ -39,6 +35,8 @@ Resources:
         - x86_64
       MemorySize: 1024
       Timeout: 900
+      # Hard concurrency cap preventing L7 "Denial of Wallet" autoscaling floods
+      ReservedConcurrentExecutions: 5
       FunctionUrlConfig:
         AuthType: NONE
       Environment:
@@ -51,8 +49,7 @@ Resources:
           APS_WEBHOOK_SECRET: !Ref ApsWebhookSecret
           REQUIRE_WEBHOOK_SIGNATURE: "true"
           REVILAY_AUTO_BOOTSTRAP: "true"
-          ENTRA_TENANT_ID: !Ref EntraTenantId
-          ALLOWED_EMAIL_DOMAIN: !Ref AllowedEmailDomain
+          APS_HUB_ID: !Ref ApsHubId
           REVILAY_API_KEY: !Ref RevilayApiKey
     Metadata:
       Dockerfile: Dockerfile
@@ -65,3 +62,6 @@ Outputs:
   RevilayWebhookUrl:
     Description: Public APS Webhook callback URL
     Value: !Sub "${RevilayFunctionUrl.FunctionUrl}api/webhook"
+  ApsOAuthCallbackUrl:
+    Description: Callback URL to register on your APS Application
+    Value: !Sub "${RevilayFunctionUrl.FunctionUrl}api/auth/callback"

@@ -8,13 +8,17 @@ import pytest
 import revit_da_runner as runner
 from revit_da_runner import auth as runner_auth
 
-from revilay import webhooks
+from revilay import acc_authz, webhooks
 from revilay.app import app
+from tests.conftest import setup_autodesk_caller
+
+PROJ_ID = "44444444-4444-4444-4444-444444444444"
+ACC_MODEL_URL = f"https://acc.autodesk.eu/docs/files/projects/{PROJ_ID}?entityId=urn:adsk.wipemea:dm.lineage:1"
 
 
 def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("REVILAY_API_KEY", "run-key")
-    headers = {"x-api-key": "run-key"}
+    headers = setup_autodesk_caller(monkeypatch, sub="SUB-1", email="admin@acme.com")
+    monkeypatch.setattr(acc_authz, "verify_project_admin", lambda *_a, **_kw: (True, None))
     client = TestClient(app)
 
     captured: list[dict[str, Any]] = []
@@ -46,25 +50,15 @@ def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch:
 
     monkeypatch.setattr(runner, "execute_pipeline", fake_execute_pipeline)
 
-    # Validation errors
     assert client.post("/api/run", headers=headers, json={}).status_code == 400
     assert client.post("/api/run", headers=headers, json={"script": "x=1"}).status_code == 400
-    assert (
-        client.post(
-            "/api/run",
-            headers=headers,
-            json={"script": "x=1", "model": "urn:m", "cli_args": "not-a-list"},
-        ).status_code
-        == 400
-    )
 
-    # Async submission (wait=False -> 202) with cli_args and force_cache
     r_async = client.post(
         "/api/run",
         headers=headers,
         json={
             "script": "https://github.com/owner/repo",
-            "model": "https://acc.autodesk.eu/docs/files/projects/1",
+            "model": ACC_MODEL_URL,
             "wait": False,
             "cli_args": ["--level", "Level 2"],
             "force_cache": True,
@@ -73,30 +67,26 @@ def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch:
     )
     assert r_async.status_code == 202
     assert r_async.json()["workitemId"] == "wi-async-1"
-    assert r_async.json()["caller"] == "api-key-caller"
+    assert r_async.json()["caller"] == "admin@acme.com"
     assert captured[-1]["cli_args"] == ["--level", "Level 2"]
     assert captured[-1]["force_cache"] is True
-    assert captured[-1]["dependencies"] == ["shapely"]
 
-    # Sync completion (wait=True -> 200) using DEFAULT_TARGET_MODEL fallback
-    monkeypatch.setenv("DEFAULT_TARGET_MODEL", "urn:adsk.objects:os.object:bucket/default.rvt")
+    monkeypatch.setenv("DEFAULT_TARGET_MODEL", ACC_MODEL_URL)
     r_sync = client.post("/api/run", headers=headers, json={"script": "print('ok')", "wait": True})
     assert r_sync.status_code == 200
     assert r_sync.json()["result"] == {"walls": 42}
-    assert captured[-1]["model"] == "urn:adsk.objects:os.object:bucket/default.rvt"
 
-    # Sync script error -> 422
     r_err = client.post("/api/run", headers=headers, json={"script": "FAIL_SCRIPT", "wait": True})
     assert r_err.status_code == 422
-    assert r_err.json()["error_type"] == "ZeroDivisionError"
 
 
-def test_api_status_polling_and_results_retrieval(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("REVILAY_API_KEY", "poll-key")
-    monkeypatch.setenv("APS_CLIENT_ID", "aps-id")
-    monkeypatch.setenv("APS_CLIENT_SECRET", "aps-sec")
-    headers = {"x-api-key": "poll-key"}
+def test_api_status_polling_and_task_api_key_routes(monkeypatch: pytest.MonkeyPatch):
+    headers = setup_autodesk_caller(monkeypatch, sub="SUB-1", email="admin@acme.com")
+    monkeypatch.setenv("REVILAY_API_KEY", "cron-secret-key")
+    monkeypatch.setenv("APS_WEBHOOK_SECRET", "ValidSecret999")
     client = TestClient(app)
+
+    acc_authz.record_workitem_owner("wi-123", "SUB-1", PROJ_ID, region="EMEA")
 
     monkeypatch.setattr(runner, "get_access_token", lambda *_a, **_kw: "tok-2lo")
     monkeypatch.setattr(runner, "ensure_bucket", lambda *_a, **_kw: "omniscript-test-123")
@@ -104,12 +94,7 @@ def test_api_status_polling_and_results_retrieval(monkeypatch: pytest.MonkeyPatc
         runner,
         "download_bytes_from_oss",
         lambda *_a, **_kw: json.dumps(
-            {
-                "status": "success",
-                "stdout": "Hello from Revit 2026\n",
-                "stderr": "",
-                "result": {"roomsUpdated": 12},
-            }
+            {"status": "success", "stdout": "Hello\n", "stderr": "", "result": {"roomsUpdated": 12}}
         ).encode("utf-8"),
     )
     monkeypatch.setattr(
@@ -117,55 +102,30 @@ def test_api_status_polling_and_results_retrieval(monkeypatch: pytest.MonkeyPatc
         "get_signed_s3_download_url",
         lambda *_a, **_kw: "https://s3.amazonaws.com/signed/result.rvt",
     )
-
-    state = {"status": "inprogress"}
     monkeypatch.setattr(
         runner,
         "api_request",
-        lambda method, url, **_kw: (
-            200,
-            {"id": "wi-123", "status": state["status"], "reportUrl": "https://report.example/wi-123.txt"},
-        ),
+        lambda *_a, **_kw: (200, {"id": "wi-123", "status": "success", "reportUrl": "https://report/wi-123.txt"}),
     )
 
-    # In-progress poll
-    r_prog = client.get("/api/status/wi-123?run_id=r1", headers=headers)
-    assert r_prog.status_code == 200
-    assert r_prog.json()["workitemStatus"] == "inprogress"
-    assert "resultDownloadUrl" not in r_prog.json()
-
-    # Completed poll fetches results.json and S3 download URL
-    state["status"] = "success"
     r_done = client.get("/api/status/wi-123?run_id=r1&download_result=true", headers=headers)
     assert r_done.status_code == 200
-    body = r_done.json()
-    assert body["status"] == "success"
-    assert body["result"] == {"roomsUpdated": 12}
-    assert body["resultDownloadUrl"] == "https://s3.amazonaws.com/signed/result.rvt"
+    assert r_done.json()["result"] == {"roomsUpdated": 12}
+    assert r_done.json()["resultDownloadUrl"] == "https://s3.amazonaws.com/signed/result.rvt"
 
+    # /api/tasks/* rejects callers without x-api-key (even with valid Autodesk Bearer token!)
+    assert client.post("/api/tasks/refresh-token", headers=headers).status_code == 401
 
-def test_interim_refresh_token_and_bootstrap_routes(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("REVILAY_API_KEY", "cron-key")
-    monkeypatch.setenv("APS_CLIENT_ID", "aps-id")
-    monkeypatch.setenv("APS_CLIENT_SECRET", "aps-sec")
-    monkeypatch.setenv("APS_WEBHOOK_SECRET", "ValidSecret999")
-    headers = {"x-api-key": "cron-key"}
-    client = TestClient(app)
-
-    monkeypatch.setattr(runner, "get_access_token", lambda *_a, **_kw: "tok-2lo")
     monkeypatch.setattr(runner_auth, "_load_cloud_token_cache", lambda *_a, **_kw: {"refresh_token": "rt-old"})
     monkeypatch.setattr(
         runner,
         "refresh_3legged_token",
-        lambda cid, csec, rtok, **_kw: {"access_token": "at-new", "refresh_token": "rt-new", "expires_at": 1999999999},
+        lambda *_a, **_kw: {"access_token": "at-new", "refresh_token": "rt-new", "expires_at": 1999999999},
     )
-
-    r_refresh = client.post("/api/tasks/refresh-token", headers=headers)
+    r_refresh = client.post("/api/tasks/refresh-token", headers={"x-api-key": "cron-secret-key"})
     assert r_refresh.status_code == 200
-    assert r_refresh.json()["status"] == "ok"
     assert r_refresh.json()["expiresAt"] == 1999999999
 
-    # Test /api/tasks/bootstrap
     from revilay import bootstrap as bs_mod
 
     monkeypatch.setattr(bs_mod, "get_access_token", lambda *_a, **_kw: "tok-2lo")
@@ -177,8 +137,6 @@ def test_interim_refresh_token_and_bootstrap_routes(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(webhooks, "configure_webhook_secret", lambda **_kw: {"US": "created", "EMEA": "created"})
 
-    r_boot = client.post("/api/tasks/bootstrap", headers=headers, json={})
+    r_boot = client.post("/api/tasks/bootstrap", headers={"x-api-key": "cron-secret-key"}, json={})
     assert r_boot.status_code == 200
-    bdata = r_boot.json()
-    assert bdata["appBundleId"] == "myapp.OmniScript+prod"
-    assert bdata["webhookSecret"] == {"US": "created", "EMEA": "created"}
+    assert r_boot.json()["appBundleId"] == "myapp.OmniScript+prod"

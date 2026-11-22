@@ -1,13 +1,14 @@
 """
 Unified CLI entrypoint (`revilay`) providing:
   - `revilay init`     : Interactive admin setup wizard (validates APS OAuth, generates compliant
-                         alphanumeric `APS_WEBHOOK_SECRET`, optionally bootstraps APS, writes `.env`,
+                         alphanumeric `APS_WEBHOOK_SECRET` + `REVILAY_API_KEY`, writes `.env`,
                          and prints Cloud Run / Container Apps / AWS Lambda deploy commands).
+  - `revilay login`    : Sign in with your Autodesk Account via `/api/auth/login`.
+  - `revilay whoami`   : Verify Autodesk authentication against `GET /api/whoami`.
   - `revilay serve`    : Run the FastAPI + Uvicorn HTTP service locally.
   - `revilay run`      : Invoke a remote `revilay` endpoint (`revilay.client`).
-  - `revilay whoami`   : Test Door 1 authentication against `GET /api/whoami`.
   - `revilay webhooks` : Manage APS/ACC webhooks (`revilay.webhooks`).
-  - `revilay mcp`      : Launch the MCP server (`revilay.mcp_server`).
+  - `revilay mcp`      : Launch the Model Context Protocol (MCP) stdio server.
 """
 
 from __future__ import annotations
@@ -39,10 +40,8 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument("--client-id", help="Autodesk APS Client ID.")
     parser.add_argument("--client-secret", help="Autodesk APS Client Secret.")
+    parser.add_argument("--aps-hub-id", help="Optional pinned ACC Hub / Account UUID (`APS_HUB_ID`).")
     parser.add_argument("--webhook-secret", help="Explicit alphanumeric APS_WEBHOOK_SECRET (auto-generated if omitted).")
-    parser.add_argument("--entra-tenant-id", help="Optional Microsoft Entra Tenant ID for Door 1 SSO.")
-    parser.add_argument("--allowed-domain", help="Optional ALLOWED_EMAIL_DOMAIN (e.g. yourcompany.com).")
-    parser.add_argument("--generate-api-key", action="store_true", help="Also generate a random REVILAY_API_KEY.")
     parser.add_argument("--env-file", default=".env", help="Destination .env file path (default: .env).")
     parser.add_argument("--skip-verify", action="store_true", help="Skip live 2-legged OAuth verification against Autodesk.")
     parser.add_argument("--register-secret", action="store_true", help="Register APS_WEBHOOK_SECRET with Autodesk immediately.")
@@ -90,32 +89,20 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
         print("Generated compliant alphanumeric APS_WEBHOOK_SECRET (40 chars).")
     os.environ["APS_WEBHOOK_SECRET"] = webhook_secret
 
-    entra_tid = (args.entra_tenant_id or config.get_entra_tenant_id() or "").strip()
-    allowed_domain = (args.allowed_domain or config.get_allowed_email_domain() or "").strip()
-    api_key = config.get_api_key()
-
+    aps_hub_id = (args.aps_hub_id or config.get_aps_hub_id() or "").strip()
+    if aps_hub_id.lower().startswith("b."):
+        aps_hub_id = aps_hub_id[2:]
     if not args.non_interactive:
-        tid_default = f" [{entra_tid}]" if entra_tid else " [optional, Enter to skip]"
-        entered_tid = input(f"3. Microsoft ENTRA_TENANT_ID for Door 1 SSO{tid_default}: ").strip()
-        if entered_tid:
-            entra_tid = entered_tid
+        hub_hint = f" [{aps_hub_id}]" if aps_hub_id else " [optional, Enter to skip]"
+        entered_hub = input(f"3. Optional APS_HUB_ID to pin to a single ACC Account{hub_hint}: ").strip()
+        if entered_hub:
+            aps_hub_id = entered_hub[2:] if entered_hub.lower().startswith("b.") else entered_hub
 
-        dom_default = f" [{allowed_domain}]" if allowed_domain else " [optional, Enter to skip]"
-        entered_dom = input(f"4. ALLOWED_EMAIL_DOMAIN (e.g. company.com){dom_default}: ").strip().lstrip("@")
-        if entered_dom:
-            allowed_domain = entered_dom
-
-        if not api_key and not args.generate_api_key:
-            gen_key_ans = input("5. Generate a static REVILAY_API_KEY for CLI/CI callers? [y/N]: ").strip().lower()
-            if gen_key_ans in ("y", "yes"):
-                api_key = generate_alphanumeric_secret(40)
-
-    if args.generate_api_key and not api_key:
-        api_key = generate_alphanumeric_secret(40)
+    api_key = config.get_api_key() or generate_alphanumeric_secret(40)
 
     do_register_secret = args.register_secret
     if not args.non_interactive and not args.skip_verify and not do_register_secret:
-        reg_ans = input("6. Register APS_WEBHOOK_SECRET with Autodesk APS (US & EMEA) right now? [Y/n]: ").strip().lower()
+        reg_ans = input("4. Register APS_WEBHOOK_SECRET with Autodesk APS (US & EMEA) right now? [Y/n]: ").strip().lower()
         do_register_secret = reg_ans in ("", "y", "yes")
 
     if do_register_secret and not args.skip_verify:
@@ -130,27 +117,27 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
         f"APS_CLIENT_SECRET={csecret}",
         f"APS_WEBHOOK_SECRET={webhook_secret}",
         "REQUIRE_WEBHOOK_SIGNATURE=true",
+        f"REVILAY_API_KEY={api_key}",
         "REVILAY_AUTO_BOOTSTRAP=true",
     ]
-    if entra_tid:
-        env_lines.append(f"ENTRA_TENANT_ID={entra_tid}")
-    if allowed_domain:
-        env_lines.append(f"ALLOWED_EMAIL_DOMAIN={allowed_domain}")
-    if api_key:
-        env_lines.append(f"REVILAY_API_KEY={api_key}")
+    if aps_hub_id:
+        env_lines.append(f"APS_HUB_ID={aps_hub_id}")
 
     env_path = os.path.abspath(args.env_file)
     with open(env_path, "w", encoding="utf-8") as f:
         f.write("\n".join(env_lines) + "\n")
 
     print(f"\nWrote configuration to: {env_path}")
+    print("\n=== Post-Deploy APS Callback URL ===")
+    print("  Add ONE Callback URL to your APS Application (https://aps.autodesk.com/myapps):")
+    print("      https://<your-revilay-domain>/api/auth/callback")
     print("\n=== Ready-to-Run Deployment Options ===")
     print("  • Local Docker (60s test):")
     print("      docker compose up -d")
     print("  • Google Cloud Run:")
     print(
         "      gcloud run deploy revilay --image ghcr.io/fireschnupfen/revilay:latest "
-        "--allow-unauthenticated --port 8080 --env-vars-file .env"
+        "--allow-unauthenticated --port 8080 --max-instances 5 --env-vars-file .env"
     )
     print("  • Azure Container Apps:")
     print(
@@ -159,6 +146,8 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
     )
     print("  • AWS Lambda (Container Image + Function URL):")
     print("      cd deploy/aws && sam build && sam deploy --guided")
+    print("  • On-Prem / Company Server (Automatic Let's Encrypt HTTPS via Caddy):")
+    print("      cp .env deploy/self-hosted/.env && cd deploy/self-hosted && docker compose up -d")
     return 0
 
 
@@ -181,13 +170,14 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
     if not raw_argv or raw_argv[0] in ("-h", "--help"):
         parser = argparse.ArgumentParser(
             prog="revilay",
-            description="revilay — Cloud-agnostic APS Design Automation & ACC Webhooks service + remote client.",
+            description="revilay — Cloud-agnostic APS Design Automation & ACC Webhooks service + Autodesk RBAC client.",
             formatter_class=argparse.RawDescriptionHelpFormatter,
             epilog="""Subcommands:
   revilay init        Interactive setup wizard (.env + APS secret registration + deploy commands)
+  revilay login       Sign in with your Autodesk Account via browser OAuth
+  revilay whoami      Verify Autodesk authentication against GET /api/whoami
   revilay serve       Start the FastAPI + Uvicorn HTTP server
   revilay run         Run a Revit Python script via a hosted revilay endpoint
-  revilay whoami      Verify Door 1 authentication against GET /api/whoami
   revilay webhooks    List, add, or remove APS / ACC webhooks
   revilay mcp         Start the Model Context Protocol (MCP) stdio server""",
         )
@@ -202,6 +192,8 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
     cmd, rest = raw_argv[0].lower(), raw_argv[1:]
     if cmd == "init":
         sys.exit(run_init_wizard(rest))
+    elif cmd == "login":
+        client.cli_main(["--login", *rest])
     elif cmd == "serve":
         run_serve(rest)
     elif cmd == "run":

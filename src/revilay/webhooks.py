@@ -1,16 +1,11 @@
 """
 APS / ACC Webhooks Manager for `revilay`.
 
-Provides functions and the `revilay-webhooks` CLI to query, register, and remove webhooks in
-Autodesk Construction Cloud (ACC) and BIM 360 projects, connecting them to `revilay` (`/api/webhook`):
-
-1. `add_revit_sync_webhook`    : Trigger when a Revit Cloud Model synchronizes with Central (`adsk.c4r` / `model.sync`).
-2. `add_revit_publish_webhook` : Trigger when a Revit Cloud Model is published to ACC Docs (`adsk.c4r` / `model.publish`).
-3. `add_file_version_webhook`  : Trigger when a new file version is added to an ACC folder (`data` / `dm.version.added`).
-4. `add_webhook`               : General-purpose helper for any APS Webhook system & event.
-5. `list_webhooks`             : Query active webhooks across US & EMEA regions (2-legged + 3-legged).
-6. `remove_webhook`            : Delete a webhook by `hookId` (auto-resolving system, event, and region).
-7. `remove_all_webhooks`       : Bulk-delete webhooks matching optional folder, event, callback, or region filters.
+Supports both GitHub script update strategies per webhook:
+  - `pin_commit=False` (`auto_latest`, default): Tracks the repository/branch so verified upstream
+    improvements automatically apply to all subscribed projects.
+  - `pin_commit=True` (`pinned_commit`): Resolves and locks the exact 40-character Git commit SHA
+    at webhook creation time.
 """
 
 from __future__ import annotations
@@ -36,11 +31,17 @@ from revit_da_runner import (
     get_access_token,
     upload_bytes_to_oss,
 )
+from revit_wire.packaging import (
+    _resolve_github_ref_and_sha,
+    is_github_url,
+    parse_github_url,
+)
 
 from . import config
 
 WEBHOOKS_V1_URL = f"{APS_BASE_URL}/webhooks/v1"
 SUPPORTED_REGIONS = ("US", "EMEA")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def _get_tokens(prefer_3legged: bool = True) -> tuple[str, str, Optional[str]]:
@@ -63,17 +64,61 @@ def _get_tokens(prefer_3legged: bool = True) -> tuple[str, str, Optional[str]]:
     return primary, token_2lo, token_3lo
 
 
+def resolve_webhook_script_mode(
+    script: Optional[str],
+    *,
+    pin_commit: bool = False,
+    github_token: Optional[str] = None,
+) -> tuple[Optional[str], str, Optional[str]]:
+    """Resolve a webhook `script` reference according to `pin_commit`:
+    Returns `(resolved_script, script_update_mode, pinned_commit_sha)` where `script_update_mode`
+    is one of `"pinned_commit"`, `"auto_latest"`, `"inline_oss"`, or `"none"`.
+    """
+    if not script or not isinstance(script, str) or not script.strip():
+        return script, "none", None
+
+    s_strip = script.strip()
+    if not is_github_url(s_strip):
+        return script, "inline_oss", None
+
+    owner, repo, ref, subpath, is_blob = parse_github_url(s_strip)
+    if ref and _FULL_SHA_RE.fullmatch(ref):
+        return s_strip, "pinned_commit", ref.lower()
+
+    if not pin_commit:
+        return s_strip, "auto_latest", None
+
+    gh_tok = config.get_github_token(github_token)
+    _resolved_ref, resolved_subpath, commit_sha = _resolve_github_ref_and_sha(
+        owner,
+        repo,
+        ref,
+        subpath,
+        is_blob=is_blob,
+        github_token=gh_tok,
+    )
+    if not commit_sha or not _FULL_SHA_RE.fullmatch(commit_sha):
+        raise RuntimeError(
+            f"Could not resolve a 40-character Git commit SHA for '{s_strip}' while `pin_commit=True`. "
+            "Check that the repository/branch exists and is accessible (or set `GITHUB_TOKEN` for private repos)."
+        )
+
+    sha_lower = commit_sha.lower()
+    if is_blob and resolved_subpath:
+        pinned_url = f"https://github.com/{owner}/{repo}/blob/{sha_lower}/{resolved_subpath}"
+    elif resolved_subpath:
+        pinned_url = f"https://github.com/{owner}/{repo}/tree/{sha_lower}/{resolved_subpath}"
+    else:
+        pinned_url = f"https://github.com/{owner}/{repo}/tree/{sha_lower}"
+
+    return pinned_url, "pinned_commit", sha_lower
+
+
 def resolve_default_callback_url(
     callback_url: Optional[str] = None,
     function_key: Optional[str] = None,
 ) -> str:
-    """Resolve the public webhook callback URL pointing to `revilay` (`/api/webhook`).
-
-    Checks in order:
-    1. Explicit `callback_url` argument
-    2. `REVILAY_WEBHOOK_URL` (or legacy `AZURE_WEBHOOK_URL`)
-    3. Derives `https://<host>/api/webhook` from `REVILAY_BASE_URL` (or legacy `AZURE_FUNCTION_URL`)
-    """
+    """Resolve the public webhook callback URL pointing to `revilay` (`/api/webhook`)."""
     config.load_env()
     url = (callback_url or "").strip() or config.get_webhook_url()
 
@@ -81,7 +126,7 @@ def resolve_default_callback_url(
         base_url = config.get_base_url()
         if base_url:
             parsed = urllib.parse.urlparse(base_url)
-            new_path = re.sub(r"/api/(run|webhooks|whoami|health|status.*)/?$", "/api/webhook", parsed.path)
+            new_path = re.sub(r"/api/(run|webhooks|whoami|health|status.*|auth.*)/?$", "/api/webhook", parsed.path)
             if new_path == parsed.path and not new_path.endswith("/webhook"):
                 prefix = parsed.path.rstrip("/")
                 if prefix.endswith("/api"):
@@ -94,10 +139,9 @@ def resolve_default_callback_url(
 
     if not url:
         raise ValueError(
-            "No `callback_url` provided and neither `REVILAY_WEBHOOK_URL` nor `REVILAY_BASE_URL` "
-            "(or legacy `AZURE_WEBHOOK_URL` / `AZURE_FUNCTION_URL`) is set.\n"
-            "Note: APS Webhooks requires a publicly reachable HTTPS URL (e.g. Cloud Run, Azure Container Apps, "
-            "AWS Lambda Function URL, or a cloudflared/ngrok tunnel; 'localhost' is rejected by Autodesk)."
+            "No `callback_url` provided and neither `REVILAY_WEBHOOK_URL` nor `REVILAY_BASE_URL` is set.\n"
+            "Note: APS Webhooks requires a publicly reachable HTTPS URL (Cloud Run, Azure Container Apps, "
+            "AWS Lambda Function URL, or an HTTPS tunnel; 'localhost' is rejected by Autodesk)."
         )
 
     if function_key and "code=" not in url and "azurewebsites.net" in url:
@@ -111,9 +155,7 @@ def configure_webhook_secret(
     secret_token: Optional[str] = None,
     regions: tuple[str, ...] | list[str] = SUPPORTED_REGIONS,
 ) -> dict[str, str]:
-    """Register or update the HMAC secret token with Autodesk APS Webhooks (`POST /webhooks/v1/tokens`)
-    across the specified regions so Autodesk signs deliveries with `x-adsk-signature`.
-    """
+    """Register or update the HMAC secret token with Autodesk APS Webhooks (`POST /webhooks/v1/tokens`)."""
     secret = (secret_token or config.get_webhook_secret()).strip()
     if not secret:
         raise ValueError(
@@ -162,9 +204,7 @@ def verify_webhook_signature(
     signature_header: str,
     secret_token: Optional[str] = None,
 ) -> bool:
-    """Verify the `x-adsk-signature` header sent by Autodesk APS Webhooks against exact `raw_body` bytes
-    using HMAC-SHA1 (or HMAC-SHA256) and constant-time comparison.
-    """
+    """Verify the `x-adsk-signature` header sent by Autodesk APS Webhooks against exact `raw_body` bytes."""
     if not signature_header or not isinstance(signature_header, str):
         return False
 
@@ -222,6 +262,8 @@ def resolve_acc_context(
         project_guid = target_input.get("projectGuid") or target_input.get("project_guid")
         lineage_urn = target_input.get("lineageUrn") or target_input.get("lineage_urn") or target_input.get("entityId")
         project_id = target_input.get("projectId") or target_input.get("project_id")
+        if not project_id and project_guid:
+            project_id = project_guid if str(project_guid).startswith("b.") else f"b.{project_guid}"
         if require_model_guid and not model_guid:
             raise ValueError("Target dict must include 'modelGuid' (or pass an ACC model browser URL).")
         if not folder_urn:
@@ -353,6 +395,9 @@ def resolve_acc_context(
         ext_data = attrs.get("extension", {}).get("data", {})
         model_guid = model_guid or ext_data.get("modelGuid")
         project_guid = project_guid or ext_data.get("projectGuid")
+
+    if not b_project_id and project_guid:
+        b_project_id = project_guid if str(project_guid).startswith("b.") else f"b.{project_guid}"
 
     region = detect_region_from_input(folder_urn or entity_urn or raw, default=region)
 
@@ -486,6 +531,12 @@ def add_webhook(
             "filter": filter_expr,
             "hookAttribute": hook_attribute,
         }
+        if isinstance(hook_attribute, dict):
+            if hook_attribute.get("scriptUpdateMode"):
+                hook_data["scriptUpdateMode"] = hook_attribute["scriptUpdateMode"]
+            if hook_attribute.get("pinnedCommitSha"):
+                hook_data["pinnedCommitSha"] = hook_attribute["pinnedCommitSha"]
+
         if hook_id:
             get_st, _, get_body = _webhook_api_request(
                 "GET", f"{endpoint}/{hook_id}", token=active_tok, region=resolved_region
@@ -534,6 +585,11 @@ def add_webhook(
             if patch_st in (200, 204):
                 matched.update(patch_payload)
                 matched["region"] = resolved_region
+                if isinstance(hook_attribute, dict):
+                    if hook_attribute.get("scriptUpdateMode"):
+                        matched["scriptUpdateMode"] = hook_attribute["scriptUpdateMode"]
+                    if hook_attribute.get("pinnedCommitSha"):
+                        matched["pinnedCommitSha"] = hook_attribute["pinnedCommitSha"]
                 print(f"   Existing webhook updated! hookId: {hook_id}")
                 return matched
             raise RuntimeError(f"Failed to PATCH existing webhook {hook_id} ({patch_st}): {patch_body}")
@@ -543,12 +599,7 @@ def add_webhook(
         client_label = cid or "<your-client-id>"
         raise RuntimeError(
             f"Failed to register `{system}/{event}` webhook (HTTP 403 Access Denied on folder {folder_urn}).\n"
-            f"Why this happens:\n"
-            f"  1. Autodesk's `adsk.c4r` (`model.sync` / `model.publish`) webhook system only accepts 2-legged Application tokens.\n"
-            f"  2. For a 2-legged token to access your ACC folder, your APS Client ID ('{client_label}') must be authorized in\n"
-            f"     ACC Account Admin -> Settings -> Custom Integrations.\n"
-            f"Workaround without ACC Account Admin:\n"
-            f"  Use `add_file_version_webhook(..., specific_file_only=True, use_triggered_file_as='model')` instead."
+            f"Ensure your APS Client ID ('{client_label}') is authorized in ACC Account Admin -> Custom Integrations."
         )
 
     raise RuntimeError(f"Failed to register webhook [{system}/{event}] (HTTP {status}): {body}")
@@ -557,6 +608,7 @@ def add_webhook(
 def _build_pipeline_hook_attribute(
     base_attribute: Optional[dict] = None,
     script: Optional[str] = None,
+    pin_commit: bool = False,
     model: Any = None,
     extra_files: Any = None,
     dependencies: Any = None,
@@ -576,39 +628,50 @@ def _build_pipeline_hook_attribute(
 
     if script is not None:
         resolved_script = script
+        script_mode = "inline_oss"
+        pinned_sha: Optional[str] = None
+
         if isinstance(script, str):
             s_strip = script.strip()
-            if (
-                "\n" not in s_strip
-                and "\r" not in s_strip
-                and not s_strip.startswith(("http://", "https://", "urn:"))
-            ):
-                for candidate in (s_strip, os.path.join(os.getcwd(), s_strip)):
-                    try:
-                        if os.path.isfile(candidate):
-                            with open(candidate, "r", encoding="utf-8") as sf:
-                                resolved_script = sf.read()
-                            break
-                    except OSError:
-                        pass
+            if is_github_url(s_strip):
+                resolved_script, script_mode, pinned_sha = resolve_webhook_script_mode(
+                    s_strip, pin_commit=pin_commit
+                )
+            else:
+                if (
+                    "\n" not in s_strip
+                    and "\r" not in s_strip
+                    and not s_strip.startswith(("http://", "https://", "urn:"))
+                ):
+                    for candidate in (s_strip, os.path.join(os.getcwd(), s_strip)):
+                        try:
+                            if os.path.isfile(candidate):
+                                with open(candidate, "r", encoding="utf-8") as sf:
+                                    resolved_script = sf.read()
+                                break
+                        except OSError:
+                            pass
 
-            # Stage inline scripts > 1,500 chars in OSS state bucket so hookAttribute stays tiny
-            if (
-                isinstance(resolved_script, str)
-                and len(resolved_script) > 1500
-                and not resolved_script.strip().startswith(("http://", "https://", "urn:"))
-            ):
-                cid, csec = config.get_aps_credentials()
-                if cid and csec:
-                    tok_2lo = get_access_token(cid, csec)
-                    state_bucket = ensure_state_bucket(tok_2lo, cid)
-                    code_bytes = resolved_script.encode("utf-8")
-                    short_sha = hashlib.sha256(code_bytes).hexdigest()[:16]
-                    obj_key = f"webhook_scripts/script-{short_sha}.py"
-                    resolved_script = upload_bytes_to_oss(
-                        tok_2lo, state_bucket, obj_key, code_bytes, label="webhook inline Python script"
-                    )
+                if (
+                    isinstance(resolved_script, str)
+                    and len(resolved_script) > 1500
+                    and not resolved_script.strip().startswith(("http://", "https://", "urn:"))
+                ):
+                    cid, csec = config.get_aps_credentials()
+                    if cid and csec:
+                        tok_2lo = get_access_token(cid, csec)
+                        state_bucket = ensure_state_bucket(tok_2lo, cid)
+                        code_bytes = resolved_script.encode("utf-8")
+                        short_sha = hashlib.sha256(code_bytes).hexdigest()[:16]
+                        obj_key = f"webhook_scripts/script-{short_sha}.py"
+                        resolved_script = upload_bytes_to_oss(
+                            tok_2lo, state_bucket, obj_key, code_bytes, label="webhook inline Python script"
+                        )
+
         attr["script"] = resolved_script
+        attr["scriptUpdateMode"] = script_mode
+        if pinned_sha:
+            attr["pinnedCommitSha"] = pinned_sha
 
     if model is not None:
         attr["model"] = model
@@ -635,6 +698,7 @@ def add_revit_sync_webhook(
     callback_url: Optional[str] = None,
     only_on_complete: bool = True,
     script: Optional[str] = None,
+    pin_commit: bool = False,
     extra_files: Any = None,
     dependencies: Any = None,
     sync_with_central: bool = False,
@@ -652,17 +716,6 @@ def add_revit_sync_webhook(
     region = ctx["region"]
     file_name = ctx.get("fileName")
 
-    if file_name:
-        print(f"   Target Revit Cloud Model: '{file_name}' (modelGuid={model_guid}, region={region})")
-    else:
-        print(f"   Target Revit Cloud Model: modelGuid={model_guid}, region={region}")
-
-    if sync_with_central:
-        print(
-            "   WARNING: `sync_with_central=True` on a `model.sync` webhook relies on `/api/webhook` sync-loop guard.",
-            file=sys.stderr,
-        )
-
     if only_on_complete:
         filter_expr = f"$[?(@.modelGuid == '{model_guid}' && @.state == 'SYNC_COMPLETE')]"
     else:
@@ -671,6 +724,7 @@ def add_revit_sync_webhook(
     attr = _build_pipeline_hook_attribute(
         base_attribute=hook_attribute,
         script=script,
+        pin_commit=pin_commit,
         model=model_url_or_dict if isinstance(model_url_or_dict, str) else {
             "region": region,
             "projectGuid": ctx.get("projectGuid"),
@@ -685,6 +739,7 @@ def add_revit_sync_webhook(
         force_cache=force_cache,
         metadata={
             "targetFileName": file_name,
+            "projectId": ctx.get("projectId"),
             "modelGuid": model_guid,
             "projectGuid": ctx.get("projectGuid"),
             "lineageUrn": ctx.get("lineageUrn"),
@@ -708,6 +763,7 @@ def add_revit_publish_webhook(
     callback_url: Optional[str] = None,
     only_on_complete: bool = True,
     script: Optional[str] = None,
+    pin_commit: bool = False,
     extra_files: Any = None,
     dependencies: Any = None,
     sync_with_central: bool = False,
@@ -725,9 +781,6 @@ def add_revit_publish_webhook(
     region = ctx["region"]
     file_name = ctx.get("fileName")
 
-    if file_name:
-        print(f"   Target Revit Cloud Model (Publish): '{file_name}' (modelGuid={model_guid}, region={region})")
-
     if only_on_complete:
         filter_expr = f"$[?(@.modelGuid == '{model_guid}' && @.state == 'PUBLISH_COMPLETE')]"
     else:
@@ -736,6 +789,7 @@ def add_revit_publish_webhook(
     attr = _build_pipeline_hook_attribute(
         base_attribute=hook_attribute,
         script=script,
+        pin_commit=pin_commit,
         model=model_url_or_dict if isinstance(model_url_or_dict, str) else {
             "region": region,
             "projectGuid": ctx.get("projectGuid"),
@@ -750,6 +804,7 @@ def add_revit_publish_webhook(
         force_cache=force_cache,
         metadata={
             "targetFileName": file_name,
+            "projectId": ctx.get("projectId"),
             "modelGuid": model_guid,
             "projectGuid": ctx.get("projectGuid"),
             "lineageUrn": ctx.get("lineageUrn"),
@@ -775,6 +830,7 @@ def add_file_version_webhook(
     specific_file_only: bool = False,
     file_name: Optional[str] = None,
     script: Optional[str] = None,
+    pin_commit: bool = False,
     target_model: Any = None,
     extra_files: Any = None,
     dependencies: Any = None,
@@ -799,7 +855,6 @@ def add_file_version_webhook(
     if specific_file_only:
         if lineage_urn:
             conditions.append(f"@.lineageUrn == '{lineage_urn}'")
-            print(f"   Filtering to specific ACC file: '{ctx.get('fileName') or lineage_urn}' (lineageUrn={lineage_urn})")
         elif resolved_file_name:
             conditions.append(f"@.name == '{resolved_file_name}'")
         else:
@@ -848,6 +903,7 @@ def add_file_version_webhook(
     attr = _build_pipeline_hook_attribute(
         base_attribute=hook_attribute,
         script=script,
+        pin_commit=pin_commit,
         model=resolved_target_model,
         extra_files=extra_files,
         dependencies=dependencies,
@@ -882,7 +938,6 @@ def _fetch_hooks_for_token_and_region(
     system: Optional[str] = None,
     event: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """Fetch all paginated webhooks for a single `(token, region)` pair."""
     if system and event:
         url: Optional[str] = f"{WEBHOOKS_V1_URL}/systems/{system}/events/{event}/hooks"
     elif system:
@@ -914,7 +969,6 @@ def list_webhooks(
     include_2legged: bool = True,
     print_summary: bool = True,
 ) -> list[dict[str, Any]]:
-    """Query and return registered webhooks across US & EMEA and 3-legged + 2-legged contexts."""
     _, tok_2lo, tok_3lo = _get_tokens(prefer_3legged=True)
     regions_to_query = [region.upper()] if region else list(SUPPORTED_REGIONS)
 
@@ -960,25 +1014,15 @@ def list_webhooks(
                 folder = (h.get("scope") or {}).get("folder") or h.get("tenant") or "?"
                 flt = h.get("filter") or "(none)"
                 cb = (h.get("callbackUrl") or "?").split("?")[0]
-                attr = h.get("hookAttribute")
+                attr = h.get("hookAttribute") or {}
+                mode = attr.get("scriptUpdateMode")
                 print(f"  [{idx}] hookId      : {hid}")
                 print(f"      Event       : {sys_name} / {evt_name}  (status={st}, region={reg})")
                 print(f"      Folder URN  : {folder}")
                 print(f"      Filter      : {flt}")
                 print(f"      Callback    : {cb}")
-                if attr:
-                    script_info = attr.get("script")
-                    target_name = attr.get("targetFileName") or attr.get("watchedFileName")
-                    extra_summary = []
-                    if target_name:
-                        extra_summary.append(f"file='{target_name}'")
-                    if script_info:
-                        s_preview = script_info if len(str(script_info)) < 50 else str(script_info)[:47] + "..."
-                        extra_summary.append(f"script='{s_preview}'")
-                    if extra_summary:
-                        print(f"      Attributes  : {', '.join(extra_summary)}")
-                    else:
-                        print(f"      Attributes  : {json.dumps(attr)}")
+                if mode:
+                    print(f"      Script Mode : {mode}")
                 print()
 
     return all_hooks
@@ -990,7 +1034,6 @@ def remove_webhook(
     event: Optional[str] = None,
     region: Optional[str] = None,
 ) -> bool:
-    """Remove a webhook by `hook_id` (auto-resolving system, event, and region when omitted)."""
     if isinstance(hook_id, dict):
         system = system or hook_id.get("system")
         event = event or hook_id.get("event")
@@ -1007,7 +1050,6 @@ def remove_webhook(
         all_hooks = list_webhooks(region=region, system=system, event=event, print_summary=False)
         matched = next((h for h in all_hooks if h.get("hookId") == hook_id), None)
         if not matched:
-            print(f"   Webhook '{hook_id}' not found in active webhooks.")
             return False
         system = matched.get("system")
         event = matched.get("event")
@@ -1036,7 +1078,6 @@ def remove_all_webhooks(
     callback_url: Optional[str] = None,
     region: Optional[str] = None,
 ) -> int:
-    """Remove all registered webhooks matching the optional filter criteria."""
     target_folder = None
     if folder_or_url:
         ctx = resolve_acc_context(folder_or_url, require_model_guid=False)
@@ -1059,15 +1100,12 @@ def remove_all_webhooks(
         to_delete.append(h)
 
     if not to_delete:
-        print("   No matching webhooks found to remove.")
         return 0
 
     removed_count = 0
     for h in to_delete:
         if remove_webhook(h):
             removed_count += 1
-
-    print(f"   Removed {removed_count} webhook(s).")
     return removed_count
 
 
@@ -1118,10 +1156,9 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
         epilog="""Examples:
   revilay-webhooks list
   revilay-webhooks add-sync -m "https://acc.autodesk.eu/docs/files/projects/..." -s "https://github.com/owner/repo" --sync
+  revilay-webhooks add-sync -m "https://acc.autodesk.eu/docs/files/projects/..." -s "https://github.com/owner/repo" --pin-commit
   revilay-webhooks add-publish -m "https://acc.autodesk.eu/docs/files/projects/..." -s my_script.py --sync
-  revilay-webhooks add-version -u "https://acc.autodesk.eu/docs/files/projects/..." --file-type ifc -s my_script.py -m "https://acc.autodesk.eu/..." --sync
   revilay-webhooks remove <hook_id>
-  revilay-webhooks clear
   revilay-webhooks set-secret [secret_token]""",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1132,83 +1169,59 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
     p_list.add_argument("--event", help="Filter by event (e.g. model.sync, model.publish, dm.version.added).")
     p_list.add_argument("--status", help="Filter by hook status (e.g. active, inactive).")
 
-    p_sync = subparsers.add_parser("add-sync", help="Register a Revit Cloud Model sync webhook (adsk.c4r / model.sync).")
-    p_sync.add_argument("-m", "--model", required=True, help="ACC browser URL of the Revit Cloud Model.")
-    p_sync.add_argument("-s", "--script", required=True, help="Script to run (GitHub URL, local .py path, or inline code).")
-    p_sync.add_argument("-e", "--extra-files", nargs="+", help="Optional extra input files.")
-    p_sync.add_argument("-d", "--deps", "--dependencies", dest="dependencies", nargs="+", help="Optional pip packages.")
-    p_sync.add_argument(
-        "--sync",
-        "--sync-with-central",
-        dest="sync_with_central",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Synchronize changes back to Central (default: False).",
-    )
-    p_sync.add_argument(
-        "--download",
-        "--download-result",
-        dest="download_result",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Save result.rvt when triggered (default: False).",
-    )
-    p_sync.add_argument("--callback-url", help="Override webhook callback URL.")
-
-    p_pub = subparsers.add_parser("add-publish", help="Register a Revit Cloud Model publish webhook (adsk.c4r / model.publish).")
-    p_pub.add_argument("-m", "--model", required=True, help="ACC browser URL of the Revit Cloud Model.")
-    p_pub.add_argument("-s", "--script", required=True, help="Script to run (GitHub URL, local .py path, or inline code).")
-    p_pub.add_argument("-e", "--extra-files", nargs="+", help="Optional extra input files.")
-    p_pub.add_argument("-d", "--deps", "--dependencies", dest="dependencies", nargs="+", help="Optional pip packages.")
-    p_pub.add_argument(
-        "--sync",
-        "--sync-with-central",
-        dest="sync_with_central",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Synchronize changes back to Central (default: False).",
-    )
-    p_pub.add_argument(
-        "--download",
-        "--download-result",
-        dest="download_result",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Save result.rvt when triggered (default: False).",
-    )
-    p_pub.add_argument("--callback-url", help="Override webhook callback URL.")
+    for sub_name, sub_help in (
+        ("add-sync", "Register a Revit Cloud Model sync webhook (adsk.c4r / model.sync)."),
+        ("add-publish", "Register a Revit Cloud Model publish webhook (adsk.c4r / model.publish)."),
+    ):
+        p = subparsers.add_parser(sub_name, help=sub_help)
+        p.add_argument("-m", "--model", required=True, help="ACC browser URL of the Revit Cloud Model.")
+        p.add_argument("-s", "--script", required=True, help="Script to run (GitHub URL, local .py path, or inline code).")
+        p.add_argument(
+            "--pin-commit",
+            dest="pin_commit",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Lock GitHub URL to its exact current 40-char commit SHA instead of auto-pulling latest branch updates.",
+        )
+        p.add_argument("-e", "--extra-files", nargs="+", help="Optional extra input files.")
+        p.add_argument("-d", "--deps", "--dependencies", dest="dependencies", nargs="+", help="Optional pip packages.")
+        p.add_argument(
+            "--sync",
+            "--sync-with-central",
+            dest="sync_with_central",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Synchronize changes back to Central (default: False).",
+        )
+        p.add_argument(
+            "--download",
+            "--download-result",
+            dest="download_result",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Save result.rvt when triggered (default: False).",
+        )
+        p.add_argument("--callback-url", help="Override webhook callback URL.")
 
     p_ver = subparsers.add_parser("add-version", help="Register a file version webhook (data / dm.version.added).")
-    p_ver.add_argument("-u", "--url", "--folder", dest="url", required=True, help="ACC folder or file browser URL (or folder URN).")
+    p_ver.add_argument("-u", "--url", "--folder", dest="url", required=True, help="ACC folder or file browser URL.")
     p_ver.add_argument("-s", "--script", required=True, help="Script to run (GitHub URL, local .py path, or inline code).")
+    p_ver.add_argument(
+        "--pin-commit",
+        dest="pin_commit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Lock GitHub URL to its exact current 40-char commit SHA instead of auto-pulling latest branch updates.",
+    )
     p_ver.add_argument("--file-type", "--ext", dest="file_type", help="File extension filter (e.g. ifc, xlsx, rvt).")
     p_ver.add_argument("--specific-file", action="store_true", help="Filter to the exact file in --url only.")
     p_ver.add_argument("--file-name", help="Filter to an exact filename in the folder.")
     p_ver.add_argument("-m", "--model", "--target-model", dest="target_model", help="Target Revit Cloud Model URL.")
-    p_ver.add_argument(
-        "--use-as",
-        choices=["extra_file", "model", "ignore"],
-        default="extra_file",
-        help="How to use the triggered file (default: extra_file).",
-    )
+    p_ver.add_argument("--use-as", choices=["extra_file", "model", "ignore"], default="extra_file")
     p_ver.add_argument("-e", "--extra-files", nargs="+", help="Optional extra input files.")
     p_ver.add_argument("-d", "--deps", "--dependencies", dest="dependencies", nargs="+", help="Optional pip packages.")
-    p_ver.add_argument(
-        "--sync",
-        "--sync-with-central",
-        dest="sync_with_central",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Synchronize changes back to Central (default: False).",
-    )
-    p_ver.add_argument(
-        "--download",
-        "--download-result",
-        dest="download_result",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Save result.rvt when triggered (default: False).",
-    )
+    p_ver.add_argument("--sync", "--sync-with-central", dest="sync_with_central", action=argparse.BooleanOptionalAction, default=False)
+    p_ver.add_argument("--download", "--download-result", dest="download_result", action=argparse.BooleanOptionalAction, default=False)
     p_ver.add_argument("--callback-url", help="Override webhook callback URL.")
 
     p_rm = subparsers.add_parser("remove", help="Remove one or more webhooks by hookId.")
@@ -1217,8 +1230,8 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
 
     p_clear = subparsers.add_parser("clear", help="Bulk-remove active webhooks.")
     p_clear.add_argument("-u", "--url", "--folder", dest="folder_or_url", help="Restrict deletion to a specific ACC folder/file URL.")
-    p_clear.add_argument("--system", help="Filter by system (e.g. adsk.c4r or data).")
-    p_clear.add_argument("--event", help="Filter by event (e.g. model.sync, model.publish, dm.version.added).")
+    p_clear.add_argument("--system", help="Filter by system.")
+    p_clear.add_argument("--event", help="Filter by event.")
     p_clear.add_argument("--callback-url", help="Filter by callback URL.")
     p_clear.add_argument("--region", choices=["US", "EMEA", "us", "emea"], help="Filter by region.")
 
@@ -1240,6 +1253,7 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
             model_url_or_dict=args.model,
             callback_url=args.callback_url,
             script=args.script,
+            pin_commit=args.pin_commit,
             extra_files=_parse_cli_extra_files(args.extra_files),
             dependencies=args.dependencies,
             sync_with_central=args.sync_with_central,
@@ -1250,6 +1264,7 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
             model_url_or_dict=args.model,
             callback_url=args.callback_url,
             script=args.script,
+            pin_commit=args.pin_commit,
             extra_files=_parse_cli_extra_files(args.extra_files),
             dependencies=args.dependencies,
             sync_with_central=args.sync_with_central,
@@ -1263,6 +1278,7 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
             specific_file_only=args.specific_file,
             file_name=args.file_name,
             script=args.script,
+            pin_commit=args.pin_commit,
             target_model=args.target_model,
             extra_files=_parse_cli_extra_files(args.extra_files),
             dependencies=args.dependencies,

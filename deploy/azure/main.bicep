@@ -18,19 +18,20 @@ param apsClientSecret string
 @description('Alphanumeric HMAC secret for APS Webhooks (auto-generated if left empty).')
 param apsWebhookSecret string = ''
 
-@description('Optional Microsoft Entra ID Tenant ID for Door 1 Bearer JWT verification.')
-param entraTenantId string = ''
-
-@description('Optional email domain restriction for Door 1 callers (e.g. yourcompany.com).')
-param allowedEmailDomain string = ''
+@description('Optional ACC Hub / Account UUID (`APS_HUB_ID`) to pin all requests to your hub.')
+param apsHubId string = ''
 
 @secure()
-@description('Optional static API key for Door 1 CLI/CI callers (`x-api-key` header).')
+@description('Optional static API key for headless `/api/tasks/*` cron jobs (`x-api-key` header).')
 param revilayApiKey string = ''
 
 var effectiveWebhookSecret = !empty(apsWebhookSecret)
   ? apsWebhookSecret
   : '${uniqueString(resourceGroup().id, appName, 'wh1')}${uniqueString(subscription().id, appName, 'wh2')}'
+
+var effectiveApiKey = !empty(revilayApiKey)
+  ? revilayApiKey
+  : '${uniqueString(resourceGroup().id, appName, 'ak1')}${uniqueString(subscription().id, appName, 'ak2')}'
 
 var envName = '${appName}-env'
 
@@ -64,7 +65,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         }
         {
           name: 'revilay-api-key'
-          value: !empty(revilayApiKey) ? revilayApiKey : 'unused'
+          value: effectiveApiKey
         }
       ]
     }
@@ -77,50 +78,40 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             cpu: json('0.5')
             memory: '1Gi'
           }
-          env: concat(
-            [
-              {
-                name: 'PORT'
-                value: '8080'
-              }
-              {
-                name: 'APS_CLIENT_ID'
-                value: apsClientId
-              }
-              {
-                name: 'APS_CLIENT_SECRET'
-                secretRef: 'aps-client-secret'
-              }
-              {
-                name: 'APS_WEBHOOK_SECRET'
-                secretRef: 'aps-webhook-secret'
-              }
-              {
-                name: 'REQUIRE_WEBHOOK_SIGNATURE'
-                value: 'true'
-              }
-              {
-                name: 'REVILAY_AUTO_BOOTSTRAP'
-                value: 'true'
-              }
-              {
-                name: 'ENTRA_TENANT_ID'
-                value: entraTenantId
-              }
-              {
-                name: 'ALLOWED_EMAIL_DOMAIN'
-                value: allowedEmailDomain
-              }
-            ],
-            !empty(revilayApiKey)
-              ? [
-                  {
-                    name: 'REVILAY_API_KEY'
-                    secretRef: 'revilay-api-key'
-                  }
-                ]
-              : []
-          )
+          env: [
+            {
+              name: 'PORT'
+              value: '8080'
+            }
+            {
+              name: 'APS_CLIENT_ID'
+              value: apsClientId
+            }
+            {
+              name: 'APS_CLIENT_SECRET'
+              secretRef: 'aps-client-secret'
+            }
+            {
+              name: 'APS_WEBHOOK_SECRET'
+              secretRef: 'aps-webhook-secret'
+            }
+            {
+              name: 'REVILAY_API_KEY'
+              secretRef: 'revilay-api-key'
+            }
+            {
+              name: 'REQUIRE_WEBHOOK_SIGNATURE'
+              value: 'true'
+            }
+            {
+              name: 'REVILAY_AUTO_BOOTSTRAP'
+              value: 'true'
+            }
+            {
+              name: 'APS_HUB_ID'
+              value: apsHubId
+            }
+          ]
           probes: [
             {
               type: 'Liveness'
@@ -144,3 +135,4 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
 
 output revilayBaseUrl string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
 output revilayWebhookUrl string = 'https://${containerApp.properties.configuration.ingress.fqdn}/api/webhook'
+output apsOAuthCallbackUrl string = 'https://${containerApp.properties.configuration.ingress.fqdn}/api/auth/callback'

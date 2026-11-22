@@ -1,0 +1,59 @@
+# Self-Hosted Company Server Stack (Zero External Cloud Providers)
+# Runs `revilay` behind `Caddy` (automatic Let's Encrypt TLS + HSTS + 1 MB request cap).
+
+services:
+  revilay:
+    image: ghcr.io/fireschnupfen/revilay:latest
+    env_file:
+      - .env
+    environment:
+      - PORT=8080
+      - OMNI_HEADLESS=1
+      - REQUIRE_WEBHOOK_SIGNATURE=true
+      - REVILAY_AUTO_BOOTSTRAP=true
+      - REVILAY_BASE_URL=https://${REVILAY_DOMAIN}
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - revilay_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      revilay:
+        condition: service_healthy
+    environment:
+      - REVILAY_DOMAIN=${REVILAY_DOMAIN:?Set REVILAY_DOMAIN in .env (e.g. revilay.yourcompany.com)}
+      - ACME_EMAIL=${ACME_EMAIL:-admin@localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - revilay_internal
+    restart: unless-stopped
+
+networks:
+  revilay_internal:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

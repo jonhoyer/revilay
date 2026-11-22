@@ -5,82 +5,85 @@
 
 **`revilay`** is a stateless, cloud-agnostic HTTP API, **Autodesk Construction Cloud (ACC) / APS Webhooks** orchestrator, and remote **Model Context Protocol (MCP)** client for **Autodesk Revit 2026** Design Automation — powered by [`revire`](https://github.com/fireschnupfen/revire) (`revit-da-runner` + `revit-wire`).
 
-A single container image (`ghcr.io/fireschnupfen/revilay:latest`) deploys unmodified with **scale-to-zero** on **Google Cloud Run**, **Azure Container Apps**, and **AWS Lambda** — with zero cloud-vendor SDK lock-in.
+A single hardened non-root container image (`ghcr.io/fireschnupfen/revilay:latest`) deploys unmodified with **scale-to-zero** on **Google Cloud Run**, **Azure Container Apps**, and **AWS Lambda** — secured end-to-end with **100% Autodesk-native authentication and ACC Project Administrator RBAC** (zero Azure/Entra or cloud-SDK lock-in).
 
 ---
 
-## Architecture
+## Architecture & Security Model
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│  Caller / AI Agent (MCP)       Autodesk APS / ACC Cloud  │
-│  Door 1: Bearer JWT / API Key  Door 2: x-adsk-signature  │
-└───────────────┬────────────────────────────┬─────────────┘
-                │ POST /api/run              │ POST /api/webhook
-                │ /api/webhooks, /api/status │ (sync, publish, version)
-                ▼                            ▼
-┌──────────────────────────────────────────────────────────┐
-│  revilay (FastAPI + Uvicorn in a single Docker image)    │
-│  • Two-Door Auth (OIDC/Entra JWT + Autodesk HMAC-SHA1)   │
-│  • Webhook CRUD & ACC folder/model context resolution    │
-│  • Infinite sync-loop guard (OSS state bucket)           │
-│  • Async / sync WorkItem dispatch & status polling       │
-└────────────────────────────┬─────────────────────────────┘
-                             │ Python library calls
-                             ▼
-┌──────────────────────────────────────────────────────────┐
-│  revire: revit-da-runner + revit-wire                    │
-│  • Script/package/GitHub resolution & wheelhouse builder │
-│  • Content-addressed SHA-256 OSS caching                 │
-│  • ACC storage URN / Cloud Model resolution              │
-│  • OmniScript AppBundle, Activity & WorkItem execution   │
-└──────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│  Project Admin / AI Agent (MCP)           Autodesk APS / ACC Cloud   │
+│  Door 1: Autodesk 3LO Bearer JWT          Door 2: x-adsk-signature   │
+│  (+ x-api-key for headless /api/tasks/*)  (Fail-closed HMAC + Replay)│
+└──────────────────┬───────────────────────────────────┬───────────────┘
+                   │ /api/auth/*, /api/run             │ POST /api/webhook
+                   │ /api/webhooks, /api/status        │ (sync, publish, version)
+                   ▼                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  revilay (FastAPI + Uvicorn in a single non-root Docker image)       │
+│  • Stateless Autodesk OAuth Relay (/api/auth/login, callback, refresh│
+│  • Single-Rule ACC RBAC: Active Project Admin on target project      │
+│  • GitHub Script Modes: Live auto_latest vs. locked 40-char SHA      │
+│  • Webhook Replay Guard (timestamp window + sha256(raw_body) dedup)  │
+│  • SSRF HTTPS/IP Guard, 1 MB Body Cap, Error Sanitization & Audit Log│
+│  • Infinite sync-loop guard (OSS state bucket) & WorkItem polling    │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ Python library calls
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│  revire: revit-da-runner + revit-wire                                │
+│  • Script/package/GitHub resolution & wheelhouse builder             │
+│  • Content-addressed SHA-256 OSS caching                             │
+│  • ACC storage URN / Cloud Model resolution                          │
+│  • OmniScript AppBundle, Activity & WorkItem execution               │
+└──────────────────────────────────────────────────────────────────────┘
 ```
+
+### Key Security Highlights
+- **100% Autodesk-Native SSO & Single-Rule RBAC:** Callers sign in with their Autodesk Account (`revilay login`) using read-only scopes (`openid user-profile:read data:read`). Both `/api/webhooks` and `/api/run` verify via the ACC Admin API (`GET /construction/admin/v1/projects/{projectId}/users`) that the caller is an **active Project Administrator (`accessLevels.projectAdmin == true`)** on that specific ACC project. *(Hub Admins join a project in ACC first, which automatically grants Project Admin rights per Autodesk's native audit model.)*
+- **Confused-Deputy & Email Verification:** Bearer JWTs are pinned to your `APS_CLIENT_ID` and verified against `https://api.aps.autodesk.com/userinfo` (`email_verified == true`).
+- **Fail-Closed Webhooks & Anti-Replay:** `REQUIRE_WEBHOOK_SIGNATURE=true` by default; `POST /api/webhook` enforces both a 10-minute event timestamp window and 24-hour `sha256(raw_body)` replay deduplication.
+- **SSRF & Payload Hardening:** Strict `1 MB` max request body (`413`) and DNS-resolving HTTPS-only outbound URL validation blocking cloud metadata (`169.254.169.254`), loopback, and private IP ranges.
+- **Per-Webhook GitHub Update Strategy (`pin_commit`):** Choose per webhook between **live central updates** (`pin_commit=False`, automatically pulling tested fixes pushed to a central repo) or **immutable commit pinning** (`pin_commit=True` / `--pin-commit`, locking the exact 40-char Git SHA).
 
 ---
 
-## Quickstart (Admin vs. Team)
+## Quickstart (Admin vs. Project Admins)
 
 ### 1. Prerequisites (Once per Organization)
-1. Create an [Autodesk Platform Services (APS)](https://aps.autodesk.com/myapps) application (`APS_CLIENT_ID` + `APS_CLIENT_SECRET`) with **Design Automation**, **Data Management**, **OSS**, and **Webhooks** APIs enabled.
-2. Authorize the Client ID in **ACC Account Admin → Settings → Custom Integrations**.
+1. Create an [Autodesk Platform Services (APS)](https://aps.autodesk.com/myapps) Traditional Web Application (`APS_CLIENT_ID` + `APS_CLIENT_SECRET`) with **Design Automation**, **Data Management**, **ACC Admin**, **OSS**, and **Webhooks** APIs enabled.
+2. Add **one** Callback URL to that APS app: `https://<your-revilay-domain>/api/auth/callback`.
+3. Authorize the Client ID in **ACC Account Admin → Settings → Custom Integrations**.
 
 ### 2. Admin Setup Wizard (`revilay init`)
-Generate a ready-to-deploy `.env` (including a compliant alphanumeric `APS_WEBHOOK_SECRET`), verify 2-legged OAuth, and register your HMAC secret across `US` and `EMEA`:
+Generate a `.env` file (with compliant alphanumeric `APS_WEBHOOK_SECRET` and `REVILAY_API_KEY`), verify 2-legged OAuth, and register your HMAC secret across `US` and `EMEA`:
 
 ```bash
 uvx revilay init
 ```
 
-### 3. Try Locally in 60 Seconds (with Real ACC Webhooks)
-Start `revilay` locally and expose an HTTPS tunnel so Autodesk Webhooks can reach your laptop:
+### 3. Project Admins & AI Agents (Zero Secrets on Laptops)
+Project Admins only need `REVILAY_BASE_URL` — `APS_CLIENT_SECRET` never leaves the server:
 
 ```bash
-docker compose up -d
-# Expose localhost:8080 via Cloudflare Quick Tunnel (or ngrok http 8080):
-cloudflared tunnel --url http://localhost:8080
-```
+# Sign in with your Autodesk Account & verify status
+REVILAY_BASE_URL=https://revilay.<company>.com uvx revilay login
+REVILAY_BASE_URL=https://revilay.<company>.com uvx revilay whoami
 
-### 4. Colleagues & AI Agents (Zero APS Credentials Needed)
-Teammates only need the `REVILAY_BASE_URL` of your deployed container — authentication uses Microsoft Entra ID browser SSO (`Authorization: Bearer <token>`) or `REVILAY_API_KEY`:
-
-```bash
-# Test authentication & eligibility
-REVILAY_BASE_URL=https://revilay.<company>.run.app uvx revilay whoami
-
-# Run a Python script on an ACC Revit Cloud Model
-REVILAY_BASE_URL=https://revilay.<company>.run.app uvx revilay run \
+# Run a Python script on an ACC Revit Cloud Model (requires Project Admin on that project)
+REVILAY_BASE_URL=https://revilay.<company>.com uvx revilay run \
   -s my_script.py \
   -m "https://acc.autodesk.eu/docs/files/projects/..." \
   --sync
 
 # Launch the MCP server for Claude Desktop, Cursor, or Antigravity
-REVILAY_BASE_URL=https://revilay.<company>.run.app uvx --from revilay revilay-mcp
+REVILAY_BASE_URL=https://revilay.<company>.com uvx --from revilay revilay-mcp
 ```
 
 ---
 
-## Multi-Cloud Deployment (Same Container Image)
+## Multi-Cloud Deployment & Production Hardening
 
 ### Google Cloud Run
 ```bash
@@ -91,64 +94,51 @@ gcloud run deploy revilay \
   --allow-unauthenticated \
   --port 8080 \
   --memory 1Gi \
+  --max-instances 5 \
   --timeout 900 \
   --env-vars-file .env
 ```
 
 ### Azure Container Apps (Consumption / Scale-to-Zero)
-Click the **Deploy to Azure** button at the top of this README, or deploy [`deploy/azure/main.bicep`](deploy/azure/main.bicep) via CLI:
-```bash
-az deployment group create \
-  --resource-group <your-rg> \
-  --template-file deploy/azure/main.bicep \
-  --parameters apsClientId="$APS_CLIENT_ID" apsClientSecret="$APS_CLIENT_SECRET"
-```
+Click **Deploy to Azure** at the top of this README, or deploy [`deploy/azure/main.bicep`](deploy/azure/main.bicep) (`minReplicas: 0`, `maxReplicas: 5`).
 
 ### AWS Lambda (Container Image + Function URL)
-`Dockerfile` includes the **AWS Lambda Web Adapter** extension (`/opt/extensions/lambda-adapter`), so the same image runs natively on AWS Lambda:
 ```bash
-cd deploy/aws
-sam build
-sam deploy --guided
+cd deploy/aws && sam build && sam deploy --guided
 ```
+Includes `ReservedConcurrentExecutions: 5` and the **AWS Lambda Web Adapter** extension.
+
+### Self-Hosted / On-Prem Company Server (Zero External Cloud Providers)
+Run `revilay` on your own Linux or Windows Server VM using [`deploy/self-hosted/`](deploy/self-hosted/README.md), which pairs `ghcr.io/fireschnupfen/revilay:latest` with **Caddy 2** for automatic Let's Encrypt HTTPS, HSTS, internal network isolation, and built-in per-IP rate limiting (`RATE_LIMIT_PER_MINUTE`):
+```bash
+cd deploy/self-hosted
+cp .env.example .env   # Set REVILAY_DOMAIN, ACME_EMAIL, and APS credentials
+docker compose up -d
+```
+
+### Recommended Edge & Backend Best Practices
+1. **Cloudflare WAF Rate-Limiting ("Denial of Wallet" Protection):** In addition to the built-in `5`-instance autoscale caps in `deploy/*`, point a custom domain (`revilay.yourcompany.com`) through Cloudflare with a WAF rate-limiting rule (e.g. `30 requests / minute / IP` on `/api/*`) so L7 request floods are dropped at the edge before invoking your container.
+2. **Cloud Secret Managers:** Mount `APS_CLIENT_SECRET`, `APS_WEBHOOK_SECRET`, and `REVILAY_API_KEY` from Google Secret Manager, Azure Key Vault, or AWS Secrets Manager.
+3. **Least-Privilege Service Account for `sync_with_central=True`:** Use an **APS Secure Service Account (SSA)** or a dedicated bot Autodesk user (`revilay-bot@company.com`) invited *only* to projects where automated model write-back is desired — never a Hub Admin's personal account.
 
 ---
 
 ## HTTP API Endpoints
 
-| Method & Path | Auth | Description |
+| Method & Path | Auth & RBAC | Description |
 | :--- | :--- | :--- |
-| `GET /api/health` *(+ `/health`, `/healthz`)* | Public | Liveness/readiness check reporting `"service": "revilay"` and config status booleans. |
-| `GET /api/whoami` | Door 1 | Verifies caller Bearer JWT / API key and `ALLOWED_USERS` / `ALLOWED_EMAIL_DOMAIN` eligibility. |
-| `POST /api/run` | Door 1 | Executes `revit_da_runner.execute_pipeline(...)` (`wait`, `cli_args`, `force_cache`, `sync_with_central`, `download_result`). |
-| `GET /api/status/{workitem_id}` | Door 1 | Polls APS WorkItem progress; returns `results.json` output and pre-signed S3 `resultDownloadUrl` on completion. |
-| `GET /api/webhooks` | Door 1 | Lists active APS/ACC webhooks across `US` & `EMEA` (`2-legged` + `3-legged`). |
-| `POST /api/webhooks` | Door 1 | Registers/updates `sync`, `publish`, `file_version`, or `custom` webhooks (`X-Forwarded-*` aware). |
-| `DELETE /api/webhooks` | Door 1 | Deletes a single webhook (`hook_id`) or bulk-clears matching webhooks (`all=true` / `folder_or_url`). |
-| `DELETE /api/webhooks/{hook_id}` | Door 1 | Deletes a single webhook by `hook_id`. |
-| `POST /api/webhook` | Door 2 (HMAC) | Verifies raw-body `x-adsk-signature`, enforces OSS WorkItem sync-loop guard, and dispatches async DA runs (`202`). |
-| `POST /api/tasks/refresh-token` | Door 1 | Interim HTTP hook for external cron jobs to keep 3-legged OAuth tokens alive in OSS before APS SSA lands. |
-| `POST /api/tasks/bootstrap` | Door 1 | Idempotently bootstraps OSS buckets, `OmniScript` AppBundle/Activity, and APS Webhook HMAC secret. |
-
----
-
-## Environment Variables
-
-`revilay` uses cloud-neutral variable names while transparently falling back to legacy `aps-accelerator` (`AZURE_*`) variables:
-
-| Purpose | Primary Name (`revilay`) | Legacy Fallback |
-| :--- | :--- | :--- |
-| APS Credentials | `APS_CLIENT_ID`, `APS_CLIENT_SECRET` | *(unchanged)* |
-| APS Webhook HMAC Secret | `APS_WEBHOOK_SECRET` | *(unchanged)* |
-| Enforce HMAC Signature | `REQUIRE_WEBHOOK_SIGNATURE` | *(unchanged)* |
-| Public Service Base URL | `REVILAY_BASE_URL` | `AZURE_FUNCTION_URL` |
-| Explicit Webhook Callback URL | `REVILAY_WEBHOOK_URL` | `AZURE_WEBHOOK_URL` |
-| Door 1 OIDC / Entra Tenant ID | `ENTRA_TENANT_ID` | `AZURE_TENANT_ID` |
-| Door 1 Static API Key | `REVILAY_API_KEY` (`x-api-key`) | `AZURE_FUNCTION_KEY` (`x-functions-key`) |
-| Door 1 User Allowlist | `ALLOWED_USERS`, `ALLOWED_EMAIL_DOMAIN` | *(unchanged)* |
-| Default Model / Script | `DEFAULT_TARGET_MODEL`, `DEFAULT_WEBHOOK_SCRIPT` | *(unchanged)* |
-| Private GitHub Script Access | `GITHUB_TOKEN` | `GH_TOKEN` |
-| Startup Self-Bootstrapping | `REVILAY_AUTO_BOOTSTRAP` | *(new)* |
+| `GET /api/health` *(+ `/health`, `/healthz`)* | Public | Liveness/readiness check reporting `"service": "revilay"` and config booleans. |
+| `GET /api/auth/login` → `/api/auth/callback` | Public (HMAC `state`) | Stateless Autodesk 3LO browser login (`openid user-profile:read data:read`). |
+| `POST /api/auth/refresh` | Public (Read-only guard) | Refreshes caller's read-only Autodesk 3LO token via server credentials. |
+| `GET /api/whoami` | Door 1 (Autodesk 3LO) | Verifies caller's Autodesk Bearer token (`client_id` + `email_verified`). |
+| `POST /api/run` | Door 1 + **Project Admin** | SSRF-checks URLs, verifies `projectAdmin == true`, and executes `revit_da_runner.execute_pipeline(...)`. |
+| `GET /api/status/{workitem_id}` | Door 1 + Owner / **Project Admin** | Polls WorkItem progress; returns `results.json` output and pre-signed S3 `resultDownloadUrl`. |
+| `GET /api/webhooks` | Door 1 + **Project Admin** | Lists active webhooks across `US` & `EMEA`, filtered to projects caller administers. |
+| `POST /api/webhooks` | Door 1 + **Project Admin** | Registers/updates `sync`, `publish`, `file_version`, or `custom` webhooks (`pin_commit` optional). |
+| `DELETE /api/webhooks` *(+ `/{hook_id}`)* | Door 1 + **Project Admin** | Verifies `projectAdmin == true` on the hook's project before deleting. |
+| `POST /api/webhook` | Door 2 (HMAC + Anti-Replay) | Verifies raw-body `x-adsk-signature`, replay freshness/dedup, and `sync_guard`; dispatches async DA run (`202`). |
+| `POST /api/tasks/refresh-token` | `REVILAY_API_KEY` | Headless cron endpoint to refresh the server's 3LO `sync_with_central` token in OSS. |
+| `POST /api/tasks/bootstrap` | `REVILAY_API_KEY` | Idempotently bootstraps OSS buckets, `OmniScript` AppBundle/Activity, and US/EMEA webhook HMAC token. |
 
 ---
 
