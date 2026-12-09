@@ -1,14 +1,15 @@
 services:
   revilay:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    # Pulls the pre-built multi-cloud GHCR image (with OmniScript.bundle.zip baked in).
+    # Uncomment `build: .` when testing local source changes against PyPI `revit-da-runner`.
     image: ghcr.io/fireschnupfen/revilay:latest
+    # build: .
     env_file:
       - .env
     environment:
       - PORT=8080
       - OMNI_HEADLESS=1
+      - REVILAY_AUTO_BOOTSTRAP=true
     ports:
       - "8080:8080"
     healthcheck:

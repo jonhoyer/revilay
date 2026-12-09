@@ -89,3 +89,43 @@ def test_mcp_server_stdio_jsonrpc_and_pin_commit_schema(monkeypatch: pytest.Monk
     assert call_resp is not None
     assert call_resp["result"]["isError"] is False
     assert captured_payload["pin_commit"] is True
+
+
+def test_revilay_sync_token_cli_and_version_parity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import tomllib
+    import revilay
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject_data["project"]["version"] == revilay.__version__ == "1.0.0"
+    assert pyproject_data["project"]["authors"] == [{"name": "Jonas Hoyer"}]
+    assert (repo_root / "LICENSE").is_file()
+
+    src_mcp = (repo_root / "src" / "revilay" / "mcp_server.py").read_bytes()
+    plugin_mcp = (repo_root / ".agents" / "plugins" / "revilay" / "mcp_server.py").read_bytes()
+    assert src_mcp == plugin_mcp
+
+    synced: list[dict] = []
+    monkeypatch.setattr(cli, "get_access_token", lambda cid, csec: "tok-2lo-test")
+    monkeypatch.setattr(
+        cli,
+        "get_3legged_token",
+        lambda cid, csec, **kw: (synced.append({"cid": cid, "csec": csec, **kw}) or "tok-3lo-test"),
+    )
+
+    from revit_da_runner import load_dotenv as real_load_dotenv
+    from revilay import config
+
+    monkeypatch.setattr(config, "load_dotenv", real_load_dotenv)
+    env_file = tmp_path / ".env"
+    env_file.write_text("APS_CLIENT_ID=cid-sync\nAPS_CLIENT_SECRET=csec-sync\n", encoding="utf-8")
+    monkeypatch.delenv("APS_CLIENT_ID", raising=False)
+    monkeypatch.delenv("APS_CLIENT_SECRET", raising=False)
+
+    rc = cli.run_sync_token(["--env-file", str(env_file), "--callback-url", "http://localhost:8080/"])
+    assert rc == 0
+    assert len(synced) == 1
+    assert synced[0]["cid"] == "cid-sync"
+    assert synced[0]["headless"] is False
+    assert synced[0]["sync_to_cloud"] is True
+    assert synced[0]["callback_url"] == "http://localhost:8080/"

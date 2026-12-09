@@ -1,24 +1,45 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "revilay"
-version = "0.1.0"
+version = "1.0.0"
 description = "Stateless, cloud-agnostic HTTP API, ACC/APS webhook orchestrator, and MCP client for Revit Design Automation powered by revire."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Lucas Hoyer" }
+    { name = "Jonas Hoyer" },
 ]
-keywords = ["autodesk", "aps", "acc", "revit", "design-automation", "webhooks", "mcp", "fastapi"]
+keywords = ["autodesk", "aps", "acc", "revit", "design-automation", "webhooks", "mcp", "fastapi", "bim", "aec"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
-    "revit-wire @ git+https://github.com/fireschnupfen/revire.git@53679b7e47813a1cab9c507c193fa595b4811676#subdirectory=packages/revit-wire",
-    "revit-da-runner @ git+https://github.com/fireschnupfen/revire.git@53679b7e47813a1cab9c507c193fa595b4811676#subdirectory=packages/revit-da-runner",
+    "revit-wire>=1.0.0,<2.0.0",
+    "revit-da-runner>=1.0.0,<2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/fireschnupfen/revilay"
+Repository = "https://github.com/fireschnupfen/revilay"
+Issues = "https://github.com/fireschnupfen/revilay/issues"
 
 [project.optional-dependencies]
 dev = [

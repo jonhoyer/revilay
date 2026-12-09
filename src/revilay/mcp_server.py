@@ -758,7 +758,7 @@ def handle_stdio_jsonrpc_message(msg: Dict[str, Any]) -> Optional[Dict[str, Any]
             "result": {
                 "protocolVersion": protocol_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "revilay", "version": "0.1.0"},
+                "serverInfo": {"name": "revilay", "version": "1.0.0"},
             },
         }
     if method == "ping":

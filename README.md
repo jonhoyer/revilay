@@ -53,7 +53,9 @@ A single hardened non-root container image (`ghcr.io/fireschnupfen/revilay:lates
 
 ### 1. Prerequisites (Once per Organization)
 1. Create an [Autodesk Platform Services (APS)](https://aps.autodesk.com/myapps) Traditional Web Application (`APS_CLIENT_ID` + `APS_CLIENT_SECRET`) with **Design Automation**, **Data Management**, **ACC Admin**, **OSS**, and **Webhooks** APIs enabled.
-2. Add **one** Callback URL to that APS app: `https://<your-revilay-domain>/api/auth/callback`.
+2. Add Callback URLs to that APS app:
+   - `https://<your-revilay-domain>/api/auth/callback` *(for `revilay login` SSO)*
+   - `http://localhost:8080/` *(optional — only needed once on an admin machine if running `revilay sync-token` to enable `sync_with_central=True`)*
 3. Authorize the Client ID in **ACC Account Admin → Settings → Custom Integrations**.
 
 ### 2. Admin Setup Wizard (`revilay init`)
@@ -61,6 +63,10 @@ Generate a `.env` file (with a compliant alphanumeric `APS_WEBHOOK_SECRET`), ver
 
 ```bash
 uvx revilay init
+
+# Optional (once, if using `--sync` / `sync_with_central=True` model write-back):
+# Sign in with your dedicated bot/service Autodesk account to seed its 3LO refresh token in OSS
+uvx revilay sync-token
 ```
 
 ### 3. Project Admins & AI Agents (Zero Secrets on Laptops)

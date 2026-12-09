@@ -32,6 +32,10 @@ def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch:
                 "workitemId": "wi-async-1",
                 "workitemStatus": "pending",
             }
+        if "MISSING_3LO" in kwargs["script"]:
+            raise RuntimeError(
+                "No valid 3-legged OAuth token found in cloud storage or APS_REFRESH_TOKEN environment variable"
+            )
         if "FAIL_SCRIPT" in kwargs["script"]:
             return {
                 "status": "error",
@@ -79,6 +83,14 @@ def test_api_run_sync_and_async_forwarding_cli_args_and_force_cache(monkeypatch:
     r_err = client.post("/api/run", headers=headers, json={"script": "FAIL_SCRIPT", "wait": True})
     assert r_err.status_code == 422
 
+    r_no_3lo = client.post(
+        "/api/run",
+        headers=headers,
+        json={"script": "MISSING_3LO", "wait": True, "sync_with_central": True},
+    )
+    assert r_no_3lo.status_code == 503
+    assert "revilay sync-token" in r_no_3lo.json()["error"]
+
 
 def test_api_status_polling_and_project_admin_task_routes(monkeypatch: pytest.MonkeyPatch):
     headers = setup_autodesk_caller(monkeypatch, sub="SUB-1", email="admin@acme.com")
@@ -119,14 +131,19 @@ def test_api_status_polling_and_project_admin_task_routes(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(acc_authz, "verify_project_admin", lambda *_a, **_kw: (True, None))
     monkeypatch.setattr(runner_auth, "_load_cloud_token_cache", lambda *_a, **_kw: {"refresh_token": "rt-old"})
-    monkeypatch.setattr(
-        runner,
-        "refresh_3legged_token",
-        lambda *_a, **_kw: {"access_token": "at-new", "refresh_token": "rt-new", "expires_at": 1999999999},
-    )
+    refresh_calls: list[dict[str, Any]] = []
+
+    def fake_refresh_3lo(cid_arg, csec_arg, rtok_arg, **kwargs):
+        refresh_calls.append({"cid": cid_arg, "csec": csec_arg, "rtok": rtok_arg, **kwargs})
+        return {"access_token": "at-new", "refresh_token": "rt-new", "expires_at": 1999999999}
+
+    monkeypatch.setattr(runner, "refresh_3legged_token", fake_refresh_3lo)
     r_refresh = client.post(f"/api/tasks/refresh-token?project_id={PROJ_ID}", headers=headers)
     assert r_refresh.status_code == 200
     assert r_refresh.json()["expiresAt"] == 1999999999
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["sync_to_cloud"] is True
+    assert refresh_calls[0]["save_local"] is False
 
     from revilay import bootstrap as bs_mod
 

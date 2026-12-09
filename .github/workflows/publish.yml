@@ -1,0 +1,68 @@
+name: Publish Package to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -c "
+          import os, tomllib
+          tag = os.environ['RELEASE_TAG'].lstrip('v')
+          with open('pyproject.toml', 'rb') as f:
+              ver = tomllib.load(f)['project']['version']
+          assert ver == tag, f'revilay version {ver!r} does not match release tag {tag!r}'
+          print(f'Package version matches release tag {tag}.')
+          "
+
+      - name: Install dependencies and run pytest suite
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m pip install -e ".[dev]"
+          pytest -v
+
+      - name: Build and validate distributions
+        run: |
+          python -m build --outdir dist/
+          python -m twine check --strict dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/
+
+  publish-pypi:
+    if: github.event_name == 'release'
+    needs: build-and-validate
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-distributions
+          path: dist/
+
+      - name: Publish revilay to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true

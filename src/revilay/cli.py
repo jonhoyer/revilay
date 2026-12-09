@@ -1,14 +1,16 @@
 """
 Unified CLI entrypoint (`revilay`) providing:
-  - `revilay init`     : Interactive admin setup wizard (validates APS OAuth, generates compliant
-                         alphanumeric `APS_WEBHOOK_SECRET`, writes `.env`, and prints Cloud Run /
-                         Container Apps / AWS Lambda / Self-Hosted deploy commands).
-  - `revilay login`    : Sign in with your Autodesk Account via `/api/auth/login`.
-  - `revilay whoami`   : Verify Autodesk authentication against `GET /api/whoami`.
-  - `revilay serve`    : Run the FastAPI + Uvicorn HTTP service locally.
-  - `revilay run`      : Invoke a remote `revilay` endpoint (`revilay.client`).
-  - `revilay webhooks` : Manage APS/ACC webhooks (`revilay.webhooks`).
-  - `revilay mcp`      : Launch the Model Context Protocol (MCP) stdio server.
+  - `revilay init`       : Interactive admin setup wizard (validates APS OAuth, generates compliant
+                           alphanumeric `APS_WEBHOOK_SECRET`, writes `.env`, and prints Cloud Run /
+                           Container Apps / AWS Lambda / Self-Hosted deploy commands).
+  - `revilay sync-token` : Authenticate a 3-legged OAuth write user/bot in browser and push the
+                           refresh token to APS OSS for headless `sync_with_central=True` runs.
+  - `revilay login`      : Sign in with your Autodesk Account via `/api/auth/login`.
+  - `revilay whoami`     : Verify Autodesk authentication against `GET /api/whoami`.
+  - `revilay serve`      : Run the FastAPI + Uvicorn HTTP service locally.
+  - `revilay run`        : Invoke a remote `revilay` endpoint (`revilay.client`).
+  - `revilay webhooks`   : Manage APS/ACC webhooks (`revilay.webhooks`).
+  - `revilay mcp`        : Launch the Model Context Protocol (MCP) stdio server.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ import string
 import sys
 from typing import Optional
 
-from revit_da_runner import get_access_token
+from revit_da_runner import get_3legged_token, get_access_token
+from revit_da_runner.oss import get_state_bucket_key
 
 from . import __version__, bootstrap, client, config, mcp_server, webhooks
 
@@ -31,6 +34,60 @@ ALPHANUMERIC_ALPHABET = string.ascii_letters + string.digits
 def generate_alphanumeric_secret(length: int = 40) -> str:
     """Generate a cryptographically random strictly alphanumeric secret (`[A-Za-z0-9]`)."""
     return "".join(secrets.choice(ALPHANUMERIC_ALPHABET) for _ in range(length))
+
+
+def run_sync_token(argv: Optional[list[str]] = None) -> int:
+    """Authenticate a 3-legged Autodesk user/service account locally and persist its write-capable
+    refresh token (`code:all data:read data:write`) to the APS OSS state bucket for headless
+    `sync_with_central=True` execution.
+    """
+    parser = argparse.ArgumentParser(
+        prog="revilay sync-token",
+        description=(
+            "Sign in with the Autodesk account used for `sync_with_central=True` model write-back "
+            "and push its 3-legged OAuth refresh token to your APS OSS state bucket."
+        ),
+    )
+    parser.add_argument("--client-id", help="Autodesk APS Client ID (defaults to APS_CLIENT_ID / .env).")
+    parser.add_argument("--client-secret", help="Autodesk APS Client Secret (defaults to APS_CLIENT_SECRET / .env).")
+    parser.add_argument(
+        "--callback-url",
+        default=None,
+        help="Local OAuth callback URL registered on your APS app (default: http://localhost:8080/).",
+    )
+    parser.add_argument("--env-file", default=".env", help="Path to .env file to load (default: .env).")
+    args = parser.parse_args(argv)
+
+    config.load_env(args.env_file)
+    existing_cid, existing_csecret = config.get_aps_credentials()
+    cid = (args.client_id or existing_cid or "").strip()
+    csecret = (args.client_secret or existing_csecret or "").strip()
+
+    if not cid or not csecret:
+        print(
+            "Error: APS_CLIENT_ID and APS_CLIENT_SECRET are required (run `revilay init` first or pass --client-id / --client-secret).",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        tok_2lo = get_access_token(cid, csecret)
+        get_3legged_token(
+            cid,
+            csecret,
+            callback_url=args.callback_url,
+            token_2legged=tok_2lo,
+            headless=False,
+            sync_to_cloud=True,
+        )
+    except Exception as exc:
+        print(f"Error syncing 3-legged OAuth write token to OSS: {exc}", file=sys.stderr)
+        return 1
+
+    bucket_key = get_state_bucket_key(cid)
+    print(f"\nSynced 3-legged OAuth write token to APS OSS state bucket '{bucket_key}/token_cache.json'.")
+    print("Headless `sync_with_central=True` runs and webhooks are now ready.")
+    return 0
 
 
 def run_init_wizard(argv: Optional[list[str]] = None) -> int:
@@ -46,6 +103,11 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--skip-verify", action="store_true", help="Skip live 2-legged OAuth verification against Autodesk.")
     parser.add_argument("--register-secret", action="store_true", help="Register APS_WEBHOOK_SECRET with Autodesk immediately.")
     parser.add_argument("--bootstrap-da", action="store_true", help="Also ensure OmniScript AppBundle & Activity on APS.")
+    parser.add_argument(
+        "--sync-token",
+        action="store_true",
+        help="Also sign in via browser (`http://localhost:8080/`) to seed the 3-legged OAuth write token in OSS for `sync_with_central=True`.",
+    )
     parser.add_argument("--non-interactive", action="store_true", help="Do not prompt on stdin; use flags/env only.")
     args = parser.parse_args(argv)
 
@@ -75,10 +137,11 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
     os.environ["APS_CLIENT_ID"] = cid
     os.environ["APS_CLIENT_SECRET"] = csecret
 
+    tok_2lo: Optional[str] = None
     if not args.skip_verify:
         print("\nVerifying 2-legged OAuth credentials against Autodesk APS...")
         try:
-            get_access_token(cid, csecret)
+            tok_2lo = get_access_token(cid, csecret)
         except Exception as exc:
             print(f"Error: Failed to authenticate with Autodesk APS: {exc}", file=sys.stderr)
             return 1
@@ -109,6 +172,23 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
     if args.bootstrap_da and not args.skip_verify:
         bootstrap.bootstrap_aps(ensure_da=True, ensure_webhook_secret=False)
 
+    do_sync_token = args.sync_token
+    if not args.non_interactive and not args.skip_verify and not do_sync_token:
+        sync_ans = input(
+            "5. Seed 3-legged OAuth write token in OSS for `sync_with_central=True` right now? "
+            "(Requires `http://localhost:8080/` Callback URL on APS app) [y/N]: "
+        ).strip().lower()
+        do_sync_token = sync_ans in ("y", "yes")
+
+    if do_sync_token and not args.skip_verify:
+        get_3legged_token(
+            cid,
+            csecret,
+            token_2legged=tok_2lo,
+            headless=False,
+            sync_to_cloud=True,
+        )
+
     env_lines = [
         "# Generated by `revilay init`",
         f"APS_CLIENT_ID={cid}",
@@ -125,9 +205,9 @@ def run_init_wizard(argv: Optional[list[str]] = None) -> int:
         f.write("\n".join(env_lines) + "\n")
 
     print(f"\nWrote configuration to: {env_path}")
-    print("\n=== Post-Deploy APS Callback URL ===")
-    print("  Add ONE Callback URL to your APS Application (https://aps.autodesk.com/myapps):")
-    print("      https://<your-revilay-domain>/api/auth/callback")
+    print("\n=== APS Callback URLs (https://aps.autodesk.com/myapps) ===")
+    print("  • Caller SSO (`revilay login`): https://<your-revilay-domain>/api/auth/callback")
+    print("  • One-time `--sync` write token seeding (`revilay sync-token`): http://localhost:8080/")
     print("\n=== Ready-to-Run Deployment Options ===")
     print("  • Local Docker (60s test):")
     print("      docker compose up -d")
@@ -171,6 +251,7 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
             formatter_class=argparse.RawDescriptionHelpFormatter,
             epilog="""Subcommands:
   revilay init        Interactive setup wizard (.env + APS secret registration + deploy commands)
+  revilay sync-token  Seed 3-legged OAuth write token in OSS for `sync_with_central=True`
   revilay login       Sign in with your Autodesk Account via browser OAuth
   revilay whoami      Verify Autodesk authentication against GET /api/whoami
   revilay serve       Start the FastAPI + Uvicorn HTTP server
@@ -189,6 +270,8 @@ def cli_main(argv: Optional[list[str]] = None) -> None:
     cmd, rest = raw_argv[0].lower(), raw_argv[1:]
     if cmd == "init":
         sys.exit(run_init_wizard(rest))
+    elif cmd in ("sync-token", "synctoken"):
+        sys.exit(run_sync_token(rest))
     elif cmd == "login":
         client.cli_main(["--login", *rest])
     elif cmd == "serve":

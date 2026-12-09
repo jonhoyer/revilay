@@ -63,6 +63,25 @@ app.add_middleware(security.RateLimitMiddleware)
 app.add_middleware(security.SecurityHeadersMiddleware)
 
 
+def _is_missing_headless_3lo_error(exc: Exception) -> bool:
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    return (
+        "No valid 3-legged OAuth token found in cloud storage" in msg
+        or "Headless 3-legged OAuth token refresh failed" in msg
+    )
+
+
+def _missing_headless_3lo_response() -> JSONResponse:
+    return json_error(
+        "Server does not have a valid 3-legged OAuth write token in OSS required for "
+        "`sync_with_central=True`. An administrator must seed it once via `revilay sync-token` "
+        "(or `revit-da-runner --sync-token`).",
+        status_code=503,
+    )
+
+
 def _sanitized_500_response(exc: Exception, *, context_label: str) -> JSONResponse:
     cid = audit.get_correlation_id()
     logging.error("%s failed [correlationId=%s]: %s", context_label, cid, exc, exc_info=True)
@@ -355,6 +374,8 @@ def _handle_webhook_callback(request: Request, raw_body: bytes) -> JSONResponse:
         )
         return JSONResponse(content=summary, status_code=202)
     except Exception as exc:
+        if _is_missing_headless_3lo_error(exc):
+            return _missing_headless_3lo_response()
         return _sanitized_500_response(exc, context_label="Webhook pipeline submission")
 
 
@@ -503,6 +524,8 @@ def run_pipeline_http(
         return JSONResponse(content=summary, status_code=http_status)
 
     except Exception as exc:
+        if _is_missing_headless_3lo_error(exc):
+            return _missing_headless_3lo_response()
         return _sanitized_500_response(exc, context_label="POST /api/run")
 
 
@@ -1074,7 +1097,14 @@ def refresh_3lo_token_http(
                 status_code=404,
             )
 
-        refreshed = runner.refresh_3legged_token(cid, csecret, refresh_tok, token_2legged=token_2legged)
+        refreshed = runner.refresh_3legged_token(
+            cid,
+            csecret,
+            refresh_tok,
+            token_2legged=token_2legged,
+            sync_to_cloud=True,
+            save_local=False,
+        )
         audit.emit_audit_event("task_refresh_token", "allowed", caller_sub=caller.sub, caller_email=caller.email, project_id=clean_pid)
         return JSONResponse(
             content={
